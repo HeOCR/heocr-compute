@@ -251,6 +251,56 @@ def reconcile_startup_cost(api, ledger: Ledger, run: dict, now=utcnow) -> bool:
     return True
 
 
+SETTLE_NOTE = ("no final line was written when the run ended and its reservation is past hours_max with no pod at the provider; "
+               "settled automatically from provider billing")
+
+
+def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_run: bool = False,
+                             pid_alive=_pid_alive) -> list[str]:
+    """Close reservations that can only be dead: past hours_max, no pod at the provider, no live runner on this machine.
+
+    A reservation with no final line keeps counting against the balance, so a crashed or killed runner would block every later
+    run. The real cost comes from provider billing; a run whose billing cannot be read is left open and reported, never guessed.
+    The provider's pod list must be verified first. Existing lines are never changed: a final line is appended, under the lock."""
+    try:
+        live = {p["id"] for p in api.list_pods()}
+    except RunPodError as e:
+        out(f"settle: pod list not verified ({e}); nothing settled")
+        return []
+    host, settled = socket.gethostname(), []
+    with ledger.locked():
+        for rid, r in ledger.runs().items():
+            res = r.get("reserve")
+            if not res or "final" in r or not ledger._counts(r):
+                continue
+            start = _parse_ts(res.get("date"))
+            if start is None or not res.get("hours_max") or now() < start + dt.timedelta(hours=float(res["hours_max"])):
+                continue                                      # no recorded limit: nothing says it is dead
+            pod_id = (r.get("pod") or {}).get("pod_id")
+            if pod_id in live:
+                continue
+            if pod_id is None and res.get("host") == host and res.get("pid") and pid_alive(int(res["pid"])):
+                continue
+            if pod_id is None:
+                usd, hours, source = 0.0, 0.0, "no pod was ever created"
+            else:
+                billed = api.billed_usd(pod_id, start.isoformat(timespec="seconds"), now().isoformat(timespec="seconds"))
+                if billed is None:
+                    out(f"settle: provider billing for pod {pod_id} (run {rid}) is not readable; left open")
+                    continue
+                per = float((r.get("pod") or {}).get("usd_per_hr") or 0)
+                usd, hours, source = round(billed, 4), (round(billed / per, 4) if per else 0.0), "RunPod pod billing readback"
+            settled.append(rid)
+            if dry_run:
+                out(f"settle (dry run): would close run {rid}: ${usd:.4f}")
+                continue
+            ledger.final(rid, pod_type=res.get("pod_type") or "unknown", hours=hours, usd=usd, status="settled_after_the_fact",
+                         pod_id=pod_id, usd_source="provider_billing" if pod_id else "no_pod", billing_source=source,
+                         billing_as_of_utc=now().isoformat(), previous_estimate_usd=res.get("usd_est"), note=SETTLE_NOTE)
+    out(f"settle: {len(settled)} dead reservations closed" if not dry_run else f"settle: {len(settled)} would be closed")
+    return settled
+
+
 def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False, now=utcnow,
           pid_alive=_pid_alive, out=print, sleep=time.sleep) -> list[str]:
     """Terminate heocr pods with no live runner: finished, past their deadline, or unknown here."""
@@ -491,6 +541,7 @@ class Runner:
     # -- the run -----------------------------------------------------------------------------------
     def run(self, spec: Spec) -> dict:
         sweep(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, sleep=self.sleep, now=self.now)
+        settle_dead_reservations(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, now=self.now)
         entries, size = self.check_inputs(spec)
         self.out(f"inputs: {len(entries)} files, {size / (1 << 20):.1f} MB, hashes, open roots and local denylist checked")
         archive = None

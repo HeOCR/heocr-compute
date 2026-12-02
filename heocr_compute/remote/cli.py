@@ -22,7 +22,7 @@ from . import budget, manifest, profiles
 from .api import RunPod, RunPodError, load_account, load_key
 from .policy import Policy, Refused
 from .ledger import Ledger, state_dir
-from .runner import DEFAULT_CAPACITY_WAIT_HOURS, RunFailed, Runner, Spec, sweep
+from .runner import DEFAULT_CAPACITY_WAIT_HOURS, RunFailed, Runner, Spec, settle_dead_reservations, sweep
 
 SMOKE_CAP_USD = 0.50
 SMOKE_INPUT = "A tiny invented input for the remote runner's smoke test.\nLine two of it.\n"
@@ -188,6 +188,7 @@ def cmd_sweep(a):
     api, led = _connect()
     killed = sweep(api, led, everything=a.all, dry_run=a.dry_run)
     print(f"sweep: {len(killed)} pods terminated")
+    settle_dead_reservations(api, led, dry_run=a.dry_run)
 
 
 def main(argv=None) -> int:
