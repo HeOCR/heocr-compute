@@ -12,6 +12,7 @@ after resolving symlinks:
        synthetic = ["~/data/synthetic-lists"]
        htext = ["~/data/htext"]
        pd_scans = ["~/data/pd-scans"]
+       own_captures = ["~/data/own-captures"]   # our own non-test captures and crops; test sets stay on the denylist
 
 2. **Local denylist.** ``~/.config/heocr/remote_denylist.txt``, also never committed, names what must
    never leave the machine even inside an open root. It is required: without it nothing is sent. One rule
@@ -37,6 +38,7 @@ OPEN_CATEGORIES = {
     "synthetic": "synthetic training lists and pages",
     "htext": "public-domain Hebrew text (HeOCR/htext)",
     "pd_scans": "public-domain scans",
+    "own_captures": "HeOCR's own phone photos, scans and crops that are not test pages (TRAIN, TRAIN-bench, DEV)",
 }
 OPEN_ROOTS_FILE = "~/.config/heocr/remote_open_roots.toml"
 DENYLIST_FILE = "~/.config/heocr/remote_denylist.txt"
