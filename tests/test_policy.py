@@ -45,6 +45,22 @@ class PolicyTest(unittest.TestCase):
         entries = manifest.build(self.d / "open/synth/lists", self.policy)
         self.assertEqual([e.path for e in entries], ["train.txt"])
 
+    def test_own_captures_category_allows_our_captures_and_still_refuses_a_hashed_test_file(self):
+        d = self.d
+        (d / "own").mkdir()
+        (d / "own/train-page.jpg").write_bytes(b"invented stand-in for a TRAIN capture\n")
+        (d / "own" / f"{hashlib.sha256(self.restricted_body).hexdigest()}.jpg").write_bytes(self.restricted_body)
+        roots = f'[roots]\nown_captures = ["{d}/own"]\n'
+        deny = f"{d}/secret-set\nsha256-names: {d}/hashed\n"
+        policy = make_policy(d, roots, deny)
+        self.assertEqual(policy.check_root(d / "own"), "own_captures")
+        with self.assertRaises(Refused):                       # a test file is refused by content wherever it sits
+            policy.check_hash(d / "own" / f"{hashlib.sha256(self.restricted_body).hexdigest()}.jpg",
+                              hashlib.sha256(self.restricted_body).hexdigest())
+        policy.check_hash(d / "own/train-page.jpg", hashlib.sha256((d / "own/train-page.jpg").read_bytes()).hexdigest())
+        with self.assertRaises(Refused):
+            policy.check_root(d / "elsewhere")
+
     def test_everything_else_refused_by_default(self):
         for p in (self.d / "elsewhere", self.d, self.d / "open", Path("/")):
             with self.subTest(p=p), self.assertRaises(Refused):
