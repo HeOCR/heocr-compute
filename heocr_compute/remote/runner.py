@@ -135,6 +135,9 @@ class Spec:
     render_bundle: bool = False  # fixed render recipe only: bounded tar + its checksum manifest
     capacity_wait_hours: float | None = DEFAULT_CAPACITY_WAIT_HOURS
     archive_credentials: Path | None = None  # optional run-scoped, autonomous R2 archive
+    detached: bool = False
+    hf_secret: str | None = None
+    hf_repo: str | None = None
 
 
 def new_run_id(now: dt.datetime) -> str:
@@ -271,7 +274,7 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
     with ledger.locked():
         for rid, r in ledger.runs().items():
             res = r.get("reserve")
-            if not res or "final" in r or not ledger._counts(r):
+            if not res or res.get("detached_cpu") or "final" in r or not ledger._counts(r):
                 continue
             start = _parse_ts(res.get("date"))
             if start is None or not res.get("hours_max") or now() < start + dt.timedelta(hours=float(res["hours_max"])):
@@ -330,7 +333,7 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
         elif deadline and now() > deadline:
             why = "past its deadline"
         elif (res.get("autonomous") and not res.get("r2_archive") and res.get("output")
-              and res.get("account") == ledger.account and "startup" in r
+              and not res.get("detached_cpu") and res.get("account") == ledger.account and "startup" in r
               and (r.get("pod") or {}).get("pod_id") == pod["id"]):
             # A finished autonomous pod whose self-deletion failed keeps billing until its deadman.
             from .api import load_hf_token
@@ -389,7 +392,7 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             record_startup(ledger, rid, pod["id"], state="startup_timeout")
         elif terminal_done:
             out(f"sweep: collect {rid} with collect-hf; provider billing settles its reservation")
-        elif rid and r is not None and "final" not in r:
+        elif rid and r is not None and "final" not in r and not res.get("detached_cpu"):
             created = _parse_ts(pod.get("createdAt")) or _parse_ts(res.get("date")) or now()
             secs = max(0.0, (now() - created).total_seconds())
             rate = float(pod.get("cost") or (r.get("pod") or {}).get("usd_per_hr") or 0)
@@ -545,6 +548,16 @@ class Runner:
         entries, size = self.check_inputs(spec)
         self.out(f"inputs: {len(entries)} files, {size / (1 << 20):.1f} MB, hashes, open roots and local denylist checked")
         archive = None
+        if spec.detached:
+            from . import hf_job
+            if spec.profile.kind != "cpu" or spec.archive_credentials or spec.render_bundle or spec.prove_deadman:
+                raise Refused("detached return requires a CPU run without another return mode")
+            if not hf_job.matches(hf_job.SECRET, spec.hf_secret) or not hf_job.matches(hf_job.REPO, spec.hf_repo):
+                raise Refused("detached runs require --hf-secret and an HeOCR --hf-repo")
+            if not math.isfinite(spec.max_pull_gb) or not 0 < spec.max_pull_gb <= 2:
+                raise Refused("detached returns support up to 2 GiB")
+            if not math.isfinite(spec.hours) or spec.hours * 3600 <= PULL_RESERVE:
+                raise Refused("detached runs need more than ten minutes for the job and return")
         if spec.archive_credentials:
             from .r2_archive import ArchiveStore
 
@@ -556,7 +569,7 @@ class Runner:
                 raise Refused("archive runs must leave at least ten minutes for R2 verification and fit within 23 hours")
             archive = ArchiveStore(spec.archive_credentials, int(spec.max_pull_gb * (1 << 30)))
         run_id = new_run_id(self.now())
-        name = pod_name(ARCHIVE_PROFILE_MARKER if archive else spec.profile.name, run_id)
+        name = pod_name(ARCHIVE_PROFILE_MARKER if archive else HF_PROFILE_MARKER if spec.detached else spec.profile.name, run_id)
         with self.launch_slot(spec, run_id) as (q, waited):
             if q is None:
                 return {"run_id": run_id, "status": "declined"}
@@ -570,10 +583,12 @@ class Runner:
             if waited:
                 manifest.verify_local(entries, spec.root, spec.policy or Policy.load())
             archive_return = (archive.scope, archive.urls(run_id, math.ceil(spec.hours * 3600) + 900, self.now())) if archive else None
-            guard_seconds = 0 if spec.render_bundle or archive else DEADMAN_GRACE + budget.STARTUP_HOURS * 3600
+            guard_seconds = 0 if spec.render_bundle or archive or spec.detached else DEADMAN_GRACE + budget.STARTUP_HOURS * 3600
             deadman = self.now() + dt.timedelta(hours=spec.hours, seconds=guard_seconds)
             transport = {"autonomous": True, "r2_archive": archive.scope,
-                         "output": {"transport": "r2"}} if archive else {}
+                         "output": {"transport": "r2"}} if archive else (
+                             {"autonomous": True, "detached_cpu": True, "output": {"repo": spec.hf_repo, "type": "dataset"},
+                              "results": str(spec.results) if spec.results else None} if spec.detached else {})
             self.ledger.reserve(run_id, profile=spec.profile.name, pod_type=spec.profile.pod_type,
                                 vcpus=spec.profile.vcpus, usd_est=q.usd_est, hours_max=q.hours,
                                 host=socket.gethostname(), deadman_utc=deadman.isoformat(timespec="seconds"), **transport)
@@ -591,11 +606,13 @@ class Runner:
         caffeinate = self._keep_awake()
         t0 = self.clock()
         deadline = t0 + spec.hours * 3600
-        strict = spec.render_bundle or archive_return is not None
+        strict = spec.render_bundle or archive_return is not None or spec.detached
         hard = deadline if strict else None
         detached = False
         try:
             env = {"PUBLIC_KEY": public_key(), "HEOCR_RUN_ID": run_id}
+            if spec.detached:
+                env["HEOCR_HF_TOKEN"] = "{{ RUNPOD_SECRET_" + spec.hf_secret + " }}"
             pod = self._create(spec.profile.body(name, env), name, hard)
             pod_id, t_created = pod["id"], self.clock()
             billed_rate = float(pod.get("cost") or 0)
@@ -613,6 +630,12 @@ class Runner:
                 raise RunFailed("bounded return requires an armed pod self-termination timer")
             self._record_pod(remote, run_id, pod_id, spec.profile.pod_type, billed_rate, hard)
             self._upload(remote, spec, entries, hard)
+            if spec.detached:
+                self._launch_detached(remote, spec, run_id, pod_id, deadline)
+                detached = True
+                record_startup(self.ledger, run_id, pod_id, state="running")
+                self.out(f"Run {run_id} is detached; collect it with heocr-remote collect {run_id}.")
+                return {"run_id": run_id, "pod_id": pod_id, "status": "detached_running", "deadman": deadman}
             if archive_return is not None:
                 self._launch_archive(remote, spec, run_id, pod_id, deadline, archive_return)
                 record_startup(self.ledger, run_id, pod_id, state="running")
@@ -783,6 +806,37 @@ class Runner:
             self.sleep(_remaining(self.clock, hard, 10))
         else:
             raise RunFailed(f"the job could not be started over SSH in {START_TRIES} tries")
+
+    def _launch_detached(self, remote, spec, run_id, pod_id, deadline):
+        # Stage the existing Hub client and supervisor without staging any credential.
+        root = "/heocr/detached-supervisor"
+        package = f"{root}/heocr_compute/remote"
+        remote.run(f"mkdir -p {package} && python3 -m pip install --break-system-packages 'huggingface_hub>=0.33.4,<3'",
+                   timeout=_remaining(self.clock, deadline, 300))
+        for path in Path(__file__).parent.glob("*.py"):
+            remote.run(f"cat > {package}/{path.name}", input=path.read_text(encoding="utf-8"),
+                       timeout=_remaining(self.clock, deadline, 60))
+        policy = spec.policy or Policy.load()
+        settings = {"output": {"repo": spec.hf_repo, "type": "dataset"}, "run_id": run_id, "pod_id": pod_id,
+                    "cmd": spec.cmd, "deadline": time.time() + deadline - self.clock(),
+                    "return_seconds": PULL_RESERVE, "pulls": spec.pulls,
+                    "pull_intermediate": spec.pull_intermediate, "max_bytes": int(spec.max_pull_gb * (1 << 30)),
+                    "deny_hashes": sorted(policy.deny_hashes), "deny_globs": policy.deny_globs,
+                    "deny_paths": [str(p) for p in policy.deny_paths],
+                    "local_results": str(self._results_dir(spec, run_id).absolute())}
+        remote.run("umask 077; cat > /heocr/detached.json", input=json.dumps(settings),
+                   timeout=_remaining(self.clock, deadline, 60))
+        self._start_job(remote, f"PYTHONPATH={root} python3 -m heocr_compute.remote.detached_worker", deadline)
+        ready_by = min(deadline, self.clock() + 60)
+        while self.clock() < ready_by:
+            try:
+                result = remote.run("test -f /heocr/detached.ready && touch /heocr/detached.ack", timeout=_remaining(self.clock, ready_by, 10), check=False)
+                if result.returncode == 0:
+                    return
+            except SSHError:
+                pass
+            self.sleep(_remaining(self.clock, ready_by, 2))
+        raise RunFailed("the detached supervisor did not acknowledge its first heartbeat")
 
     def _launch_archive(self, remote, spec, run_id, pod_id, deadline, transport):
         scope, urls = transport

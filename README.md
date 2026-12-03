@@ -174,3 +174,33 @@ Offline only: the RunPod API and the pod are fakes, the SSH tar streams run agai
 ## Licence
 
 Apache-2.0.
+
+### Detached CPU runs
+
+A CPU run can return through an existing **private** HeOCR Hugging Face dataset
+instead of keeping this Mac awake. Install the Hub client (`pip install '.[render]'`)
+and configure the same local Hub token used for training collection. Supply the
+name of a RunPod managed secret containing the Hub token; the pod receives the
+secret through its environment, never as a file or command argument.
+
+```sh
+heocr-remote run --profile cpu --manifest inputs.json --cmd 'bash in/job.sh' \
+  --detached --hf-secret HUB_TOKEN --hf-repo HeOCR/private-results --hours 2
+heocr-remote status
+heocr-remote collect RUN_ID
+```
+
+Keep the local process running through CPU admission, input upload and the first
+supervisor heartbeat. A queued run has no pod yet: closing the Mac or killing the
+launcher while it waits cancels that wait. Once the run ID is reported as detached,
+the pod supervises the job and retries a private Hub upload, then removes itself.
+The job is stopped ten minutes before the wall limit to leave time for the return;
+the pod's independent dead-man switch removes it at the limit even if upload fails.
+The usual input allowlist and denylist apply. Returnable outputs are checked against
+the denylist before publication; a match prevents publication. The pod needs Python,
+pip, and network access to install the Hub client and reach the private repository.
+
+Collect after the pod has terminated. Collection pins a private revision, verifies
+the archive and each returned file, and writes the usual results directory with
+`SHA256SUMS` and `exit_code`. Repeat collection safely to reconcile delayed provider
+billing. A failed job still returns available logs and outputs when publication works.

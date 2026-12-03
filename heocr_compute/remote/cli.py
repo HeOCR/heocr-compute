@@ -87,7 +87,9 @@ def _spec(a, p: profiles.Profile, manifest_path, root, cmd, run_cap) -> Spec:
                 max_pull_gb=getattr(a, "max_pull_gb", 2.0), max_upload_gb=getattr(a, "max_upload_gb", 20.0),
                 dry_run=a.dry_run, yes=a.yes,
                 capacity_wait_hours=getattr(a, "capacity_wait_hours", DEFAULT_CAPACITY_WAIT_HOURS),
-                archive_credentials=getattr(a, "r2_archive_credentials", None))
+                archive_credentials=getattr(a, "r2_archive_credentials", None),
+                detached=getattr(a, "detached", False), hf_secret=getattr(a, "hf_secret", None),
+                hf_repo=getattr(a, "hf_repo", None))
 
 
 def _report(res) -> int:
@@ -95,7 +97,7 @@ def _report(res) -> int:
     if res.get("deadman"):
         print(f"dead-man's switch: {res['deadman']}" +
               (f", self-removal: {res['self_removal']}" if res.get("self_removal") else ""))
-    return 0 if res["status"] in ("ok", "dry_run", "declined", "archive_running") else 1
+    return 0 if res["status"] in ("ok", "dry_run", "declined", "archive_running", "detached_running") else 1
 
 
 def cmd_run(a):
@@ -109,6 +111,20 @@ def cmd_collect_archive(a):
 
     api, ledger = _connect()
     return collect(api, ledger, a.run_id, a.r2_archive_credentials, Path(a.results).expanduser())
+
+
+def cmd_collect(a):
+    from .detached_collect import collect
+    return collect(a, *_connect())
+
+
+def cmd_status(a):
+    _, ledger = _connect()
+    for run_id, run in sorted(ledger.runs().items()):
+        reserve = run.get("reserve", {})
+        if reserve.get("detached_cpu") and reserve.get("account") == ledger.account:
+            state = run.get("final", {}).get("status", "open")
+            print(f"{run_id} detached {reserve['pod_type']} {state}; repository {reserve['output']['repo']}; pod {run.get('pod', {}).get('pod_id', '?')}; deadline {reserve['deadman_utc']}")
 
 
 def cmd_render(a):
@@ -242,6 +258,9 @@ def main(argv=None) -> int:
     r.add_argument("--pull", action="append", help="glob of out/ files to bring back (default: all returnable)")
     r.add_argument("--pull-intermediate", action="store_true", help="also bring back intermediate checkpoints")
     r.add_argument("--max-upload-gb", type=float, default=20.0)
+    r.add_argument("--detached", action="store_true", help="return results through a private Hub repository")
+    r.add_argument("--hf-secret", help="RunPod managed Hub token secret name for --detached")
+    r.add_argument("--hf-repo", help="private HeOCR Hub dataset for --detached results")
     r.add_argument("--r2-archive-credentials", type=Path,
                    help="launch an autonomous private R2 return of out/output.tar using a mode-600 credential file")
     run_flags(r)
@@ -288,6 +307,12 @@ def main(argv=None) -> int:
     train.add_argument("--dry-run", action="store_true")
     train.add_argument("--yes", action="store_true")
     capacity_wait(train)
+
+    detached_collect = sub.add_parser("collect", help="collect a detached CPU run")
+    detached_collect.add_argument("run_id")
+    detached_collect.add_argument("--results", help="override the run's local results root")
+    detached_collect.set_defaults(fn=cmd_collect)
+    sub.add_parser("status", help="show detached CPU runs and their deadlines").set_defaults(fn=cmd_status)
 
     collect = sub.add_parser("collect-hf", help="verify and collect an autonomous run after pod teardown")
     collect.set_defaults(fn=cmd_collect_hf)
