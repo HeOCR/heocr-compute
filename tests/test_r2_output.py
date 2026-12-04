@@ -110,6 +110,21 @@ class R2OutputTest(unittest.TestCase):
             publisher.put("model.pt", stream, 5)
         self.assertEqual(opener.return_value.open.call_count, 1)
 
+    def test_late_answer_is_not_a_failure(self):
+        urls = create_urls()
+        with patch.object(r2_output.urllib.request, "build_opener") as opener:
+            publisher = r2_output.Publisher(urls, JOB)
+        there = urllib.error.HTTPError(urls["model.pt"], 412, "there", {}, io.BytesIO())
+        with patch.object(r2_output.time, "sleep"):
+            opener.return_value.open.side_effect = [TimeoutError(), there]
+            publisher.put("model.pt", io.BytesIO(b"fresh"), 5)
+            self.assertEqual(opener.return_value.open.call_count, 2)
+            opener.return_value.open.reset_mock(side_effect=True)
+            opener.return_value.open.side_effect = TimeoutError()
+            with self.assertRaises(hf_job.PublishError):
+                publisher.put("model.pt", io.BytesIO(b"fresh"), 5)
+            self.assertEqual(opener.return_value.open.call_count, r2_output.PUT_ATTEMPTS)
+
     def test_orders_outputs_before_progress_and_keeps_startup_distinct(self):
         publisher = r2_output.Publisher(create_urls(), JOB)
         names = []

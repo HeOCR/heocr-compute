@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shlex
 import stat
+import time
 import urllib.error
 import urllib.request
 
@@ -18,6 +19,9 @@ STARTUP = "startup.json"
 TERMINAL = "receipt.json"
 RECEIPT_LIMIT = 64 * 1024
 URLS_LIMIT = 96 * 1024
+# R2 can take longer than ten seconds to confirm a checkpoint of 100 MB.
+PUT_TIMEOUT = 60
+PUT_ATTEMPTS = 4
 HEADERS = {"Content-Type": "application/octet-stream", "If-None-Match": "*"}
 SIGNED_HEADERS = "content-type;host;if-none-match"
 
@@ -63,23 +67,31 @@ class Publisher:
         self.opener = urllib.request.build_opener(r2_input.NoRedirect(), urllib.request.ProxyHandler({}))
 
     def put(self, name, data, size):
-        for _ in range(2):
+        unanswered = False
+        for attempt in range(PUT_ATTEMPTS):
+            if attempt:
+                time.sleep(5 * attempt)
             if hasattr(data, "seek"):
                 data.seek(0)
             request = urllib.request.Request(self.urls[name], method="PUT", data=data,
                                              headers={**HEADERS, "Content-Length": str(size)})
             try:
-                with self.opener.open(request, timeout=10) as response:
+                with self.opener.open(request, timeout=PUT_TIMEOUT) as response:
                     if response.status == 200:
                         return
                     break
             except urllib.error.HTTPError as exc:
                 code = exc.code
                 exc.close()
+                if code == 412 and unanswered:
+                    # The key belongs to this run only and a PUT stores the whole body or nothing:
+                    # an earlier attempt arrived and only its answer was lost.
+                    return
                 if code not in (408, 429) and not 500 <= code <= 599:
                     break
+                unanswered = unanswered or code >= 500
             except OSError:
-                continue
+                unanswered = True
             except ValueError:
                 break
         raise hf_job.PublishError("private R2 output PUT could not be confirmed") from None
