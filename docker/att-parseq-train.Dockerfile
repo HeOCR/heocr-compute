@@ -1,7 +1,7 @@
 # Arm ATT (attention line recognizer): PARSeq trainer for Recipe B and control C.
 # The base image provides the autonomous HF training supervisor and entrypoint. The job's own
 # trainer script and data arrive as pinned job inputs; this image only fixes the runtime.
-FROM ghcr.io/heocr/heocr-compute-train@sha256:78414e4554ad4d1c55574b66e4b3fa3012c0bbb89b1725592d44e5a18e737bc8
+FROM ghcr.io/heocr/heocr-compute-train@sha256:4c64293577660238850ed5c61db049a4bd163a4c890116c80231569c1790d282
 
 COPY experiments/att/requirements-parseq-linux.txt /opt/att-parseq-requirements.txt
 # baudm/parseq at 1902db043c029a7e03a3818c616c06600af574be (Apache-2.0; LICENSE and NOTICE kept in /opt/parseq).
