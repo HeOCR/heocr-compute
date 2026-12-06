@@ -23,14 +23,15 @@ def fix_quotes(t):
     return "".join(out)
 
 def answer_json(t):
-    t = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", t.strip())
-    t = HEB_QUOTE.sub(r'\\"', t)
-    for u in (t, fix_quotes(t)):
-        try: return json.loads(u)
+    """(answer, level): level 0 = parsed as sent; 1 = after removing code fences; 2 = after also escaping bare quotes; None = unparsed.
+    Eval 12-06: the pass uses level 0 only; the share at levels 1-2 is reported beside it, and every arm goes through this same code."""
+    tries = [t]
+    f = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", t.strip()); tries.append(f)
+    tries.append(fix_quotes(HEB_QUOTE.sub(r'\\"', f)))
+    for level, u in enumerate(tries):
+        try: return json.loads(u), level
         except Exception: pass
-    t = fix_quotes(t)
-    i, j = min([k for k in (t.find("{"), t.find("[")) if k >= 0], default=-1), max(t.rfind("}"), t.rfind("]"))
-    return json.loads(t[i:j + 1]) if i >= 0 and j > i else None
+    return None, None
 
 class Table(HTMLParser):
     def __init__(s): super().__init__(); s.rows, s.cell = [], None
@@ -100,14 +101,16 @@ if __name__ == "__main__":
     timing = {}
     tf = raw.parent / "timing.jsonl"
     if tf.exists(): timing = {j["id"]: j for j in map(json.loads, open(tf))}
-    ok = bad = 0
+    ok = bad = 0; levels = open(out / "parse_levels.jsonl", "w")
     for r in map(json.loads, open(roster)):
         stem = r["id"].replace(":", "__"); f = raw / f"{stem}.txt"
         if not f.exists(): continue
-        try: a = answer_json(f.read_text()); bl = blocks_of(a) if a is not None else None
-        except Exception: bl = None
+        try: a, level = answer_json(f.read_text()); bl = blocks_of(a) if a is not None else None
+        except Exception: bl, level = None, None
+        levels.write(json.dumps(dict(id=r["id"], level=level if bl else None)) + "\n")
         if not bl: bad += 1; continue
         size = timing.get(stem, {}).get("size") or [0, 0]
         rec = record(r["image"], size, bl, arm); rec["pages"][0]["class"] = rec["pages"][0].pop("class_")
         (out / f"{r['id'].replace(':', '__')}.json").write_text(json.dumps(rec, ensure_ascii=False)); ok += 1
-    print("records", ok, "unparsed", bad)
+    levels.close(); L = [json.loads(l)["level"] for l in open(out / "parse_levels.jsonl")]
+    print("records", ok, "unparsed", bad, "by level", {k: L.count(k) for k in (0, 1, 2, None)})
