@@ -1,4 +1,6 @@
-# Page reader from an open vision-language model: the gate (v1)
+# Page reader from an open vision-language model: the gate (v2)
+
+v2 adds eval's tightening (12-06) before any figure; v1 is kept as GATE-v1.md.
 
 Written before any figure. Changing it after the first scored run needs a new version and the lead's word; the old version stays.
 
@@ -9,9 +11,14 @@ heocr's record (text in reading order, tables with cells, fields) better than he
 
 ## Pages
 
-- DEV pages only, from a list eval issues for this work (forms and reports, pointed literature, office pages, old scans, phone photos).
-  No test page, held-out set, reservation, UC-W or UC-T page, sealed set or partner page. The list's digest is recorded here when it
-  arrives; the same list serves every arm.
+- DEV pages only, from a roster heocr-runner issues for this work (forms and reports, tables, pointed literature, office pages, old
+  scans, phone photos); eval accepts it by sha, which is recorded here. The same list serves every arm.
+- Never on the list: any test or held-out page (including the wide set's sealed part), UC-W, UC-T, PH1 TEST, PS-v1, PDF-D T, partner
+  pages, the DEV215 unviewed leg, the view-B ids, and wide-set files with rights `public_web_private_test_only`.
+- Pods take only list pages whose rights are open, public_body, public-domain or our own captures: our rented machine, private
+  storage, deleted at round end, never redistributed; no weights or outputs published with page text.
+- The 100-page zero-shot subset is disjoint from the rest of the list and from every training list.
+- DEV was used to develop heocr, so it favours heocr; read every comparison with that in mind.
 - Formal figures come only from eval's own reads, after this gate passes on DEV.
 
 ## Arms, same pages, same scorer
@@ -23,9 +30,13 @@ heocr's record (text in reading order, tables with cells, fields) better than he
 
 ## Measures (per page, then per category)
 
-- Text: character error rate on the page's text in reading order, by heocr's usual scorer.
-- Tables: cell content accuracy and structure (matched cells), by the usual table scorer.
-- Fields: share of fields right, where the page has fields.
+Every arm goes through one wrapper written by heocr-scorer and accepted by eval by sha before the first arm, with the same
+normalisation for all. The Gemini prompt and each base model's prompt are recorded by sha before it reads a page.
+
+- Text: page_cer (f93f21c0) on text in reading order, and order-free o_cer (bff962be); line_fold_v1, NFKC, bidi removal.
+- Tables: pdf_d_measures (50197091) cell adjacency relations.
+- Numbers: uct_numbers (bb5fe8f1).
+- Fields: recall of reference field values, as UC-W does; defined in the wrapper and accepted with it.
 - Record: share of pages whose output is a valid heocr record (parsed, no lost page). An invalid page counts as empty text.
 - Cost: seconds per page and peak GPU memory, on the stated GPU.
 
@@ -38,7 +49,8 @@ heocr's record (text in reading order, tables with cells, fields) better than he
 
 ## Pass (step 3, the fine-tuned model)
 
-All of:
+A difference counts only when the 95% interval of a paired bootstrap over pages (2,000 draws, seed 0) of "fine-tuned minus heocr 0.4.4"
+excludes zero. A category counts only with at least 20 pages; smaller ones are reported, not decisive. All of:
 - Fields and text on forms/reports better than heocr 0.4.4.
 - Pointed literature character error rate better than heocr 0.4.4.
 - No category worse than heocr 0.4.4 by more than 1 point of character error rate, or more than 2 points of cell or field accuracy.
@@ -48,7 +60,8 @@ Reported next to Gemini 3.8 Flash on the same pages; matching it is the aim, not
 ## Training data
 
 Open training side only, read from R2: synth-gen's certain-order real pages, hdocsyngen's synthetic documents, our generated pages and
-line pairs. Every list passes the usual screens before use (test pixels, reservations, held-out publishers, PDF-D, rights holds,
+line pairs. No page of the DEV list is trained on: every training list is screened against the list's file shas and addresses.
+Every list passes the usual screens before use (test pixels, reservations, held-out publishers, PDF-D, rights holds,
 never-train items). Nothing from UC-W, UC-T or sealed sets.
 
 ## Budget
@@ -58,4 +71,5 @@ local disks and pods when the round ends.
 
 ## Reporting
 
-DEV figures go only to the lead, eval and modern; never in PRs, issues or public pages.
+DEV figures go only to the lead, eval and modern; never in PRs, issues or public pages. Formal figures come only from eval's own read,
+a separate registration after this gate passes.
