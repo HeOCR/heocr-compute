@@ -91,7 +91,7 @@ Use the [bounded line-render template](docs/line-render-pilot.md) to render pinn
 
 Only open training inputs go to a pod: synthetic lists, htext and public-domain scans. `policy.py` checks every file, by its path as given and after resolving symlinks, when the manifest is written and again before upload. No flag loosens it.
 
-1. **Open roots, an allowlist.** A file is sent only when it lies under a root listed for one of the open categories: `synthetic`, `htext`, `pd_scans` or `own_captures` (HeOCR's own phone photos, scans and crops that are not test pages). Everything else is refused by default, including a symlink that leads out of its root. The categories are fixed in code. Where their roots are on a machine goes in a local file that is never committed:
+1. **Open roots, an allowlist.** A file is sent only when it lies under a root listed for one of the open categories: `synthetic`, `htext`, `pd_scans`, `own_captures` (HeOCR's own phone photos, scans and crops that are not test pages) or `public_body_dev` (the wide set's public_body pages named by an accepted DEV roster, in a folder of their own). Everything else is refused by default, including a symlink that leads out of its root. The categories are fixed in code. Where their roots are on a machine goes in a local file that is never committed:
 
    ```toml
    # ~/.config/heocr/remote_open_roots.toml
@@ -100,6 +100,7 @@ Only open training inputs go to a pod: synthetic lists, htext and public-domain 
    htext = ["~/data/htext"]
    pd_scans = ["~/heocr-remote/open/pd_scans"]
    own_captures = ["~/heocr-remote/open/captures"]
+   public_body_dev = ["~/heocr-remote/open/public_body_dev"]
    ```
 
 2. **A local denylist,** also never committed: what must never leave the machine, even from inside an open root. It is required, so without it nothing is sent. One rule per line:

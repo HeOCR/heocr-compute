@@ -61,6 +61,17 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(Refused):
             policy.check_root(d / "elsewhere")
 
+    def test_public_body_dev_category_opens_only_its_own_folder(self):
+        d = self.d
+        (d / "pbdev").mkdir()
+        (d / "pbdev/w-0001.png").write_bytes(b"invented stand-in for a public_body DEV page\n")
+        (d / "wide-open").mkdir()
+        (d / "wide-open/other.png").write_bytes(b"invented stand-in for another page of the wide tree\n")
+        policy = make_policy(d, f'[roots]\npublic_body_dev = ["{d}/pbdev"]\n', f"{d}/secret-set\n")
+        self.assertEqual(policy.check_root(d / "pbdev"), "public_body_dev")
+        with self.assertRaises(Refused):                       # the rest of the wide tree stays closed
+            policy.check_root(d / "wide-open")
+
     def test_everything_else_refused_by_default(self):
         for p in (self.d / "elsewhere", self.d, self.d / "open", Path("/")):
             with self.subTest(p=p), self.assertRaises(Refused):
