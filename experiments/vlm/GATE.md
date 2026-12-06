@@ -45,6 +45,10 @@ normalisation for all. The Gemini prompt and each base model's prompt are record
   output not charged, never as whole-page CER. Pointed pages are scored on letters with points removed. The bootstrap resamples
   page groups (all captures of one source page together).
 - Record: share of pages whose output is a valid heocr record (parsed, no lost page). An invalid page counts as empty text.
+- 2026-12-06 (eval's ruling, before any arm reads): every arm's answer goes through the same converter, which records a repair level
+  per answer: 0 = parsed as sent, 1 = after removing a code-fence wrapper, 2 = after also escaping bare quotes inside strings. The
+  pass counts levels 0 and 1 as valid (a wrapper removed changes no character of the content); level 2 does not count (it alters
+  content). The level-0-only share and the level ≤ 2 share are reported beside it, for every arm including Gemini and heocr.
 - Cost: seconds per page and peak GPU memory, on the stated GPU.
 
 ## Zero-shot pick (step 1)
