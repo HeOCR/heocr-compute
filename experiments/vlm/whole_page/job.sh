@@ -20,23 +20,24 @@ run_training() {
     echo "$(date -u +%FT%TZ) starting model"
     work/venv/bin/python -u in/train.py --base work/base --dataset work/dataset --output out "$@"
 }
+smoke=0
 if [[ "${1:-}" == smoke ]]; then
+    smoke=1
     shift
-    ( run_training --synthetic-only "$@" ) > >(tee out/training.log) 2>&1 &
-    child=$!
-    status=0
-    wait "$child" || status=$?
-    printf '%s\n' "$status" > out/training.exit
-    echo "$(date -u +%FT%TZ) training exit=$status"
+    mode=--synthetic-only
+else
+    mode=--save-adapter
+fi
+( run_training "$mode" "$@" ) > out/training.log 2>&1 &
+child=$!
+status=0
+wait "$child" || status=$?
+printf '%s\n' "$status" > out/training.exit
+echo "$(date -u +%FT%TZ) training exit=$status"
+if (( smoke )); then
     # Keep the pod reachable for the required 10-minute live log read.
     remaining=$((660 - SECONDS + started))
     if (( remaining > 0 )); then sleep "$remaining"; fi
-else
-    ( run_training --save-adapter "$@" ) > >(tee out/training.log) 2>&1 &
-    child=$!
-    status=0
-    wait "$child" || status=$?
-    printf '%s\n' "$status" > out/training.exit
 fi
 # Absolute paths and unrelated intermediate state are excluded from the return.
 items=(training.log training.exit pod.json)
