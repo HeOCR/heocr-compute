@@ -87,7 +87,8 @@ def _spec(a, p: profiles.Profile, manifest_path, root, cmd, run_cap) -> Spec:
                 max_pull_gb=getattr(a, "max_pull_gb", 2.0), max_upload_gb=getattr(a, "max_upload_gb", 20.0),
                 dry_run=a.dry_run, yes=a.yes,
                 capacity_wait_hours=getattr(a, "capacity_wait_hours", DEFAULT_CAPACITY_WAIT_HOURS),
-                archive_credentials=getattr(a, "r2_archive_credentials", None))
+                archive_credentials=getattr(a, "r2_archive_credentials", None),
+                archive_train_pins=getattr(a, "r2_train_pins", None))
 
 
 def _report(res) -> int:
@@ -244,6 +245,8 @@ def main(argv=None) -> int:
     r.add_argument("--max-upload-gb", type=float, default=20.0)
     r.add_argument("--r2-archive-credentials", type=Path,
                    help="launch an autonomous private R2 return of out/output.tar using a mode-600 credential file")
+    r.add_argument("--r2-train-pins", type=Path,
+                   help="exact approved R2 TRAIN archive pins for autonomous archive runs")
     run_flags(r)
     r.set_defaults(fn=cmd_run)
 

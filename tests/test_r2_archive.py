@@ -13,9 +13,12 @@ from unittest import mock
 from heocr_compute.remote import r2_archive
 from heocr_compute.remote import r2_archive_worker as worker
 from heocr_compute.remote.ledger import Ledger
+from heocr_compute.remote.policy import Policy, Refused
 
 RUN_ID = "20261125-120000-abcd"
 SCOPE = {"account": "1" * 32, "bucket": "invented-private-output", "max_bytes": 20_480}
+TRAIN_PIN = {"account": "1" * 32, "transport": "r2", "path": "invented/train.tar",
+             "target": "train.tar", "size": 110, "sha256": "4" * 64}
 
 
 def urls():
@@ -190,3 +193,42 @@ class ArchiveTest(unittest.TestCase):
         ), mock.patch.object(worker, "publish", side_effect=lambda *_: events.append("publish")):
             self.assertEqual(worker.supervise(self.root), 0)
         self.assertEqual(events, ["render", "publish", "terminate"])
+
+    def test_train_archive_pins_check_denylist_and_total_budget(self):
+        path = self.root / "pins.json"
+        path.write_text(json.dumps([TRAIN_PIN]))
+        self.assertEqual(r2_archive.train_inputs(path, Policy(), max_bytes=120), [TRAIN_PIN])
+        with self.assertRaisesRegex(ValueError, "fit the input cap"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=109)
+        with self.assertRaises(Refused):
+            r2_archive.train_inputs(path, Policy(deny_hashes=frozenset({TRAIN_PIN["sha256"]})), max_bytes=120)
+        path.write_text(json.dumps([{**TRAIN_PIN, "target": "../train.tar"}]))
+        with self.assertRaisesRegex(ValueError, "archive name"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=120)
+
+    def test_archive_child_sees_verified_inputs_without_signed_urls(self):
+        secret = self.root / ".archive-secret"
+        source = urls()[worker.ARCHIVE]["GET"]
+        get = source.replace("invented-private-output/runs/" + RUN_ID + "/output.tar",
+                             "heocr-train-private/invented/train.tar")
+        secret.write_text(json.dumps({**self.settings, "inputs": [TRAIN_PIN], "input_urls": {"train.tar": get}}))
+        events = []
+
+        def download(pin, url, target):
+            self.assertFalse(secret.exists())
+            self.assertEqual((pin, url), (TRAIN_PIN, get))
+            target.write_bytes(b"invented verified input")
+            events.append("download")
+
+        def run(args, **kwargs):
+            if args[0] == "timeout":
+                self.assertEqual((self.root / "r2-in/train.tar").read_bytes(), b"invented verified input")
+                self.assertNotIn(get, str(kwargs["env"]))
+                events.append("render")
+            else:
+                events.append("terminate")
+
+        with (mock.patch.object(worker.r2_input, "download", side_effect=download),
+              mock.patch.object(worker.subprocess, "run", side_effect=run), mock.patch.object(worker, "publish")):
+            self.assertEqual(worker.supervise(self.root), 0)
+        self.assertEqual(events, ["download", "render", "terminate"])

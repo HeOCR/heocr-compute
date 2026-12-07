@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tarfile
+import time
 import urllib.error
 import urllib.request
 
@@ -123,10 +124,14 @@ def publish(root, settings, opener=None):
 
 def supervise(root):
     secret = root / ".archive-secret"
+    started = time.monotonic()
     try:
         try:
             with secret.open("rb") as stream:
-                settings = json.loads(stream.read(32769))
+                raw = stream.read(65537)
+                if len(raw) > 65536:
+                    raise ValueError("archive settings exceed 64 KiB")
+                settings = json.loads(raw)
         finally:
             secret.unlink(missing_ok=True)
         verify_urls(settings["scope"], settings["run_id"], settings["urls"],
@@ -135,9 +140,27 @@ def supervise(root):
         allowed = ("PATH", "LANG", "LC_ALL", "HOME", "LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES",
                    "NVIDIA_VISIBLE_DEVICES")
         env = {key: os.environ[key] for key in allowed if key in os.environ}
+        pins = settings.get("inputs", [])
+        urls = r2_input.read_urls({"inputs": pins}, json.dumps(settings.get("input_urls", {})),
+                                  min_remaining=settings["seconds"])
         (root / "archive.ready").touch(exist_ok=False)
         with (root / "out" / "job.log").open("wb") as log:
-            subprocess.run(["timeout", "--kill-after=10", str(settings["seconds"]), "bash", "-lc", settings["cmd"]],
+            if pins:
+                inputs = root / "r2-in"
+                inputs.mkdir(mode=0o700, exist_ok=False)
+                for pin in pins:
+                    name = pin["target"]
+                    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.tar", name):
+                        raise ValueError("invalid R2 input target")
+                    log.write(f"Downloading verified R2 input: {name}\n".encode())
+                    log.flush()
+                    r2_input.download(pin, urls[name], inputs / name)
+                log.write(b"R2 inputs verified. Starting job.\n")
+                log.flush()
+            seconds = int(settings["seconds"] - (time.monotonic() - started)) if pins else settings["seconds"]
+            if seconds <= 0:
+                raise ValueError("R2 inputs consumed the work allowance")
+            subprocess.run(["timeout", "--kill-after=10", str(seconds), "bash", "-lc", settings["cmd"]],
                            cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, check=True)
         publish(root, settings)
     except Exception:
