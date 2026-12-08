@@ -41,3 +41,9 @@ Collection checks the reserved bucket, run and pod, streams the archive and
 checks its size and SHA-256 locally. The verified archive and manifest appear
 together in the run's result directory. Provider billing settles separately.
 Pass the verified data through the applicable CLEAN intake before use.
+
+### TRAIN inputs from R2
+
+For a trusted training recipe, pass `--r2-train-pins` with a JSON array of exact approved inputs from `heocr-train-private`. Each row has `transport: "r2"`, the Cloudflare `account`, an object `path` ending in `.tar`, a unique `.tar` filename as `target`, the byte `size`, and the `sha256`. Record the approved training manifest, rights and contamination checks separately. The local SSH manifest carries the recipe and the runner still enforces open roots and its denylist. Use `--max-upload-gb` to bound the sum of local and R2 inputs.
+
+The launcher locally signs object-scoped GETs and sends them over SSH stdin with the output settings. The supervisor deletes the settings file, verifies the inputs into `/heocr/r2-in`, and starts the recipe with the remaining work time. Training commands receive neither the URL nor the signing credential. The same pod deadline governs input download, training, and the archive return. Keep large model weights and training shards on R2 to avoid transferring them through the local SSH manifest.

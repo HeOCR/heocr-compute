@@ -13,8 +13,53 @@ import stat
 import tempfile
 
 from . import hf_job
+from . import r2_input
 from .r2_archive_worker import (ARCHIVE, MAX_ARCHIVE, MAX_RECEIPT, OPERATIONS, PUT_HEADERS, RECEIPT,
                                 SCHEMA, archive_size, object_key, sha_file, verify_urls)
+
+
+def train_inputs(path, policy, *, max_bytes):
+    """Accept only exact R2 tar pins that also pass the local denylist."""
+    with path.open("rb") as stream:
+        raw = stream.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("R2 TRAIN pin list exceeds 8 KiB")
+    pins = json.loads(raw)
+    if not isinstance(pins, list) or not 1 <= len(pins) <= 8:
+        raise ValueError("expected one to eight R2 TRAIN archive pins")
+    targets = set()
+    for pin in pins:
+        if not isinstance(pin, dict) or set(pin) != {"transport", "account", "path", "target", "size", "sha256"}:
+            raise ValueError("R2 TRAIN pins require exact account, key, target, size and SHA-256")
+        if (pin["transport"] != "r2" or not hf_job.matches(hf_job.R2_ACCOUNT, pin["account"])
+                or not hf_job.matches(hf_job.SHA, pin["sha256"]) or not hf_job.size_ok(pin["size"])):
+            raise ValueError("invalid R2 TRAIN pin")
+        name = pin["target"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.tar", name)
+                or not hf_job.safe_path(pin["path"]).endswith(".tar") or name in targets):
+            raise ValueError("invalid or repeated R2 TRAIN archive name")
+        if policy.deny_reason(pin["path"]):
+            raise ValueError("R2 TRAIN object key matches the local denylist")
+        policy.check_hash(pin["path"], pin["sha256"])
+        targets.add(name)
+    if len({pin["account"] for pin in pins}) != 1 or sum(pin["size"] for pin in pins) > max_bytes:
+        raise ValueError("R2 TRAIN inputs must share an account and fit the input cap")
+    return pins
+
+
+def train_input_urls(pins, *, lifetime, now):
+    from .r2_output import LocalR2
+
+    if not pins:
+        return {}
+    store = LocalR2(pins[0]["account"])
+    try:
+        urls = {pin["target"]: store.client.generate_presigned_url(
+            "get_object", Params={"Bucket": store.bucket, "Key": pin["path"]}, ExpiresIn=lifetime,
+        ) for pin in pins}
+    except Exception:
+        raise ValueError("could not sign the approved R2 TRAIN objects") from None
+    return r2_input.read_urls({"inputs": pins}, json.dumps(urls), now=now, min_remaining=lifetime - 60)
 
 
 def _credentials(path):
