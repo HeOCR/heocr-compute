@@ -5,6 +5,7 @@ import argparse
 from html.parser import HTMLParser
 import json
 from pathlib import Path
+import re
 import shutil
 
 from data import ID, ORIGINS, digest, read_rows
@@ -71,10 +72,19 @@ def collect_renders(manifests, output):
                 parser.flush()
                 if not parser.lines:
                     raise ValueError(f"{page_id}: empty transcription")
+                source = {"origin": row["origin"], "licence": row["licence"], **(row.get("source") or {})}
+                if not any(key in source for key in ("source_id", "source_pdf_sha256", "leaf_1based")):
+                    source.update(source_pdf_sha256=row.get("pdf_sha256"), leaf_1based=1)
+                file_sha, scan_id = source.get("source_pdf_sha256"), source.get("source_id")
+                leaf = source.get("leaf_1based")
+                if (type(leaf) is not int or leaf < 1 or not (
+                    (isinstance(file_sha, str) and re.fullmatch(r"[0-9a-f]{64}", file_sha))
+                    or (isinstance(scan_id, str) and scan_id.strip())
+                )):
+                    raise ValueError(f"{page_id}: missing physical source identity or leaf")
                 staged = f"{page_id}.png"
                 shutil.copyfile(image, output / staged)
                 write_row(pages, {**row, "image": staged})
-                source = {"origin": row["origin"], "licence": row["licence"], **(row.get("source") or {})}
                 write_row(units, {"id": page_id, "source": source, "pins": {"image_sha256": row["image_sha256"]},
                                   "lines": parser.lines})
                 seen.add(page_id)
