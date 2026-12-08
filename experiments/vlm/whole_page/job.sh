@@ -6,6 +6,17 @@ umask 077
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 mkdir -p out work
 started=$SECONDS
+backend=qwen
+base_mode=base
+transformers_version=4.57.6
+peft_version=0.18.1
+if [[ "${1:-}" == granite ]]; then
+    backend=granite
+    base_mode=granite-base
+    transformers_version=5.23.0
+    peft_version=0.22.0
+    shift
+fi
 run_training() {
     echo "$(date -u +%FT%TZ) preparing whole-page training"
     python3 -m venv --system-site-packages work/venv
@@ -14,11 +25,11 @@ run_training() {
             --index-url https://download.pytorch.org/whl/cu128 'torchvision==0.23.0'
     fi
     work/venv/bin/python -m pip --disable-pip-version-check install -q \
-        'transformers==4.57.6' 'peft==0.18.1' 'Pillow==11.3.0'
-    python3 in/unpack.py /heocr/r2-in/base.tar /heocr/work/base base
+        "transformers==$transformers_version" "peft==$peft_version" 'Pillow==11.3.0'
+    python3 in/unpack.py /heocr/r2-in/base.tar /heocr/work/base "$base_mode"
     python3 in/unpack.py /heocr/r2-in/train.tar /heocr/work/dataset train
     echo "$(date -u +%FT%TZ) starting model"
-    work/venv/bin/python -u in/train.py --base work/base --dataset work/dataset --output out "$@"
+    work/venv/bin/python -u in/train.py --base work/base --dataset work/dataset --output out --backend "$backend" "$@"
 }
 smoke=0
 if [[ "${1:-}" == smoke ]]; then

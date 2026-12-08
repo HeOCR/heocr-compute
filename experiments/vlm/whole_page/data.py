@@ -11,6 +11,10 @@ import tarfile
 
 MODEL = "Qwen/Qwen3-VL-2B-Instruct"
 REVISION = "89644892e4d85e24eaac8bacfd4f463576704203"
+MODEL_PINS = {
+    "qwen": (MODEL, REVISION, "<|im_end|>"),
+    "granite": ("ibm-granite/granite-docling-v2-2b", "1188de9c73d1944d15bbd03ea8691fffe9d1ac09", "<|end_of_text|>"),
+}
 ORIGINS = frozenset({"hdocsyngen-invented", "synthgen", "htext-render", "born-digital", "private-train"})
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 PROMPT = ("Transcribe every visible word in this Hebrew document page in logical reading order. "
@@ -30,13 +34,14 @@ def read_rows(path):
             yield json.loads(line)
 
 
-def prepare(manifest, output, base, maximum):
+def prepare(manifest, output, base, maximum, backend="qwen"):
     from tokenizers import Tokenizer
 
+    model, revision, eos_token = MODEL_PINS[backend]
     tokenizer = Tokenizer.from_file(str(base / "tokenizer.json"))
-    eos = tokenizer.token_to_id("<|im_end|>")
+    eos = tokenizer.token_to_id(eos_token)
     if eos is None:
-        raise ValueError("expected the Qwen assistant end token")
+        raise ValueError(f"missing the {backend} assistant end token")
     output.mkdir(parents=True, exist_ok=False)
     (output / "pages").mkdir()
     ids, images, counts = set(), set(), {}
@@ -72,7 +77,7 @@ def prepare(manifest, output, base, maximum):
             stream.write(json.dumps(record, separators=(",", ":")) + "\n")
     if not ids:
         raise ValueError("empty TRAIN roster")
-    meta = {"schema": "heocr.vlm.train.v1", "model": MODEL, "revision": REVISION, "counts": counts,
+    meta = {"schema": "heocr.vlm.train.v1", "model": model, "revision": revision, "counts": counts,
             "manifest_sha256": digest(manifest), "tokenizer_sha256": digest(base / "tokenizer.json"),
             "train_sha256": digest(output / "train.jsonl"), "max_target_tokens": maximum}
     (output / "dataset.json").write_text(json.dumps(meta, sort_keys=True) + "\n", encoding="utf-8")
@@ -97,9 +102,10 @@ def main():
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--backend", choices=MODEL_PINS, default="qwen")
     parser.add_argument("--max-target-tokens", type=int, default=4096)
     args = parser.parse_args()
-    meta = prepare(args.manifest, args.output, args.base, args.max_target_tokens)
+    meta = prepare(args.manifest, args.output, args.base, args.max_target_tokens, args.backend)
     bundle(args.output, args.archive)
     print(json.dumps({"counts": meta["counts"], "bytes": args.archive.stat().st_size,
                       "sha256": digest(args.archive)}, sort_keys=True))

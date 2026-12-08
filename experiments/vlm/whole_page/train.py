@@ -7,13 +7,14 @@ from pathlib import Path
 import random
 import time
 
-from data import MODEL, PROMPT, REVISION, digest, read_rows
+from data import MODEL_PINS, PROMPT, digest, read_rows
 
 
-def load_dataset(root, base):
+def load_dataset(root, base, backend="qwen"):
     dataset = json.loads((root / "dataset.json").read_text(encoding="utf-8"))
     metadata = (dataset["schema"], dataset["model"], dataset["revision"])
-    if metadata != ("heocr.vlm.train.v1", MODEL, REVISION):
+    model, revision, _ = MODEL_PINS[backend]
+    if metadata != ("heocr.vlm.train.v1", model, revision):
         raise ValueError("unsupported dataset or model pin")
     if (digest(base / "tokenizer.json") != dataset["tokenizer_sha256"]
             or digest(root / "train.jsonl") != dataset["train_sha256"]):
@@ -24,17 +25,33 @@ def load_dataset(root, base):
     return rows
 
 
-def page_features(processor, image, max_pixels):
+def model_class(backend):
+    if backend == "granite":
+        from transformers import GraniteDoclingForConditionalGeneration
+        return GraniteDoclingForConditionalGeneration
+    from transformers import Qwen3VLForConditionalGeneration
+    return Qwen3VLForConditionalGeneration
+
+
+def page_features(processor, image, max_pixels, backend="qwen"):
     messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": PROMPT}]}]
     prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    return processor(text=[prompt], images=[image], return_tensors="pt",
-                     images_kwargs={"size": {"longest_edge": max_pixels, "shortest_edge": 56 * 56}})
+    if backend == "granite":
+        tile = processor.image_processor.size
+        total_tiles = max_pixels // (tile["height"] * tile["width"])
+        if total_tiles < 1:
+            raise ValueError("image pixel budget cannot fit one Granite tile")
+        # A multi-tile page also carries a full-page thumbnail.
+        images_kwargs = {"max_patches": max(1, total_tiles - 1), "dense_max_patches": 0}
+    else:
+        images_kwargs = {"size": {"longest_edge": max_pixels, "shortest_edge": 56 * 56}}
+    return processor(text=[prompt], images=[image], return_tensors="pt", images_kwargs=images_kwargs)
 
 
-def make_batch(processor, image, target, device, context, max_pixels):
+def make_batch(processor, image, target, device, context, max_pixels, backend="qwen"):
     import torch
 
-    features = page_features(processor, image, max_pixels)
+    features = page_features(processor, image, max_pixels, backend)
     prefix = features["input_ids"]
     if prefix.shape[1] + len(target) > context:
         raise ValueError("full page and target exceed training context; truncation is disabled")
@@ -52,24 +69,25 @@ def run(args):
     import torch
     from PIL import Image
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    from transformers import AutoProcessor
 
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("a BF16 CUDA GPU is required")
     torch.manual_seed(args.seed)
     device = torch.device("cuda:0")
-    rows = load_dataset(args.dataset, args.base)
+    rows = load_dataset(args.dataset, args.base, args.backend)
     if args.synthetic_only and any(row["origin"] not in {"hdocsyngen-invented", "synthgen"} for row in rows):
         raise ValueError("smoke training only accepts invented synthetic pages")
     processor = AutoProcessor.from_pretrained(args.base, local_files_only=True)
     processor.tokenizer.padding_side = "right"
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
+    model = model_class(args.backend).from_pretrained(
         args.base, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa",
     ).to(device)
     model.config.use_cache = False
     # Target language attention modules only and leave the vision tower frozen.
+    language_layers = ".text_model.layers." if args.backend == "granite" else ".language_model.layers."
     targets = [name for name, _ in model.named_modules()
-               if ".language_model.layers." in name and name.endswith((".q_proj", ".v_proj"))]
+               if language_layers in name and name.endswith((".q_proj", ".v_proj"))]
     if not targets:
         raise ValueError("model has no expected language attention modules")
     model = get_peft_model(model, LoraConfig(r=16, lora_alpha=32, target_modules=targets, task_type="CAUSAL_LM"))
@@ -94,8 +112,8 @@ def run(args):
             raise ValueError("TRAIN image hash mismatch")
         with Image.open(path) as image:
             batch = make_batch(processor, image.convert("RGB"), row["target_ids"], device,
-                               args.context, args.max_pixels)
-        result = model(**batch)
+                               args.context, args.max_pixels, args.backend)
+        result = model(**batch, use_cache=False)
         loss = result.loss
         if not torch.isfinite(loss):
             raise RuntimeError("non-finite training loss")
@@ -128,6 +146,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("base", "dataset", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--backend", choices=MODEL_PINS, default="qwen")
     parser.add_argument("--steps", type=int, default=12)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--accumulate", type=int, default=1)

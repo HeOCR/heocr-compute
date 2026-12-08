@@ -6,19 +6,22 @@ import json
 from pathlib import Path
 import time
 
-from data import ID, digest, read_rows
-from train import page_features
+from data import ID, MODEL_PINS, digest, read_rows
+from train import model_class, page_features
 
 
-def transcribe(model, processor, image, max_tokens, max_pixels):
+def transcribe(model, processor, image, max_tokens, max_pixels, backend="qwen"):
     tokenizer = processor.tokenizer
-    eos = tokenizer.convert_tokens_to_ids("<|im_end|>")
-    features = page_features(processor, image, max_pixels).to(model.device)
+    eos = tokenizer.convert_tokens_to_ids(MODEL_PINS[backend][2])
+    features = page_features(processor, image, max_pixels, backend).to(model.device)
     prefix = features["input_ids"].shape[1]
     result = model.generate(**features, do_sample=False, max_new_tokens=max_tokens, eos_token_id=eos)
     tokens = result[0, prefix:].tolist()
-    complete = bool(tokens) and tokens[-1] == eos and len(tokens) < max_tokens
-    answer = tokenizer.decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+    terminated = bool(tokens) and tokens[-1] == eos
+    complete = terminated and len(tokens) < max_tokens
+    if terminated:
+        tokens = tokens[:-1]
+    answer = tokenizer.decode(tokens, skip_special_tokens=backend == "qwen", clean_up_tokenization_spaces=False)
     if not complete:
         return "truncated", answer
     if not answer.strip() or "<incomplete/>" in answer:
@@ -30,10 +33,10 @@ def run(args):
     import torch
     from PIL import Image
     from peft import PeftModel
-    from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
+    from transformers import AutoProcessor
 
     processor = AutoProcessor.from_pretrained(args.base, local_files_only=True)
-    model = Qwen3VLForConditionalGeneration.from_pretrained(
+    model = model_class(args.backend).from_pretrained(
         args.base, local_files_only=True, dtype=torch.bfloat16, attn_implementation="sdpa",
     ).to("cuda:0")
     if args.adapter:
@@ -52,7 +55,9 @@ def run(args):
                 if path.is_symlink() or digest(path) != row["image_sha256"]:
                     raise ValueError("image identity mismatch")
                 with Image.open(path) as image:
-                    status, answer = transcribe(model, processor, image.convert("RGB"), args.max_tokens, args.max_pixels)
+                    status, answer = transcribe(
+                        model, processor, image.convert("RGB"), args.max_tokens, args.max_pixels, args.backend,
+                    )
             except (RuntimeError, OSError, ValueError) as error:
                 status, answer = f"error:{type(error).__name__}", ""
             stream.write(json.dumps({"id": page_id, "status": status, "text": answer,
@@ -65,6 +70,7 @@ if __name__ == "__main__":
     for name in ("base", "pages", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--adapter", type=Path)
+    parser.add_argument("--backend", choices=MODEL_PINS, default="qwen")
     parser.add_argument("--max-tokens", type=int, default=4096)
     parser.add_argument("--max-pixels", type=int, default=2352000)
     run(parser.parse_args())
