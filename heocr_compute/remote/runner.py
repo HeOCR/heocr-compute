@@ -146,11 +146,6 @@ def pod_name(profile: str, run_id: str) -> str:
     return f"{POD_PREFIX}{profile}-{run_id}"
 
 
-def run_id_of(name: str) -> str | None:
-    m = re.fullmatch(rf"{POD_PREFIX}[a-z0-9]+-(\d{{8}}-\d{{6}}-[0-9a-f]{{4}})", name or "")
-    return m.group(1) if m else None
-
-
 def _cpu_pod_vcpus(pod: dict) -> int:
     status = pod.get("status")
     if status in ("EXITED", "TERMINATED"):
@@ -304,35 +299,37 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
 
 def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False, now=utcnow,
           pid_alive=_pid_alive, out=print, sleep=time.sleep) -> list[str]:
-    """Terminate heocr pods with no live runner: finished, past their deadline, or unknown here."""
+    """Sweep only pods whose exact provider IDs are recorded in this ledger."""
     host = socket.gethostname()
-    runs = ledger.runs()
+    runs_by_pod_id = {}
+    for run in ledger.runs().values():
+        pod_id = run.get("pod", {}).get("pod_id")
+        if pod_id:
+            runs_by_pod_id[pod_id] = run
     killed = []
-    ours = [p for p in api.list_pods() if (p.get("name") or "").startswith(POD_PREFIX)]
-    out(f"sweep: {len(ours)} heocr pods on the account")
-    for pod in ours:
-        name = pod.get("name") or ""
-        rid = run_id_of(name)
-        r = runs.get(rid) if rid else None
-        res = (r or {}).get("reserve") or {}
+    heocr_pods = [p for p in api.list_pods() if (p.get("name") or "").startswith(POD_PREFIX)]
+    out(f"sweep: {len(heocr_pods)} heocr pods on the account")
+    for pod in heocr_pods:
+        name = pod["name"]
+        pod_id = pod["id"]
+        r = runs_by_pod_id.get(pod_id)
+        if r is None:
+            out(f"sweep: warning: {pod_id} ({name}) is absent from the caller's ledger. Leaving it running.")
+            continue
+        rid = r["run_id"]
+        res = r.get("reserve") or {}
         deadline = _parse_ts(res.get("deadman_utc"))
         startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
         startup_timeout = False
         terminal_done = False
         if everything:
             why = "--all"
-        elif r is None:
-            if rid and name.startswith(("heocr-hf-", "heocr-archive-")):
-                # An autonomous pod can have been launched from another Mac.
-                continue
-            why = "not in this machine's ledger"
         elif "final" in r:
             why = "its run already finished"
         elif deadline and now() > deadline:
             why = "past its deadline"
         elif (res.get("autonomous") and not res.get("r2_archive") and res.get("output")
-              and res.get("account") == ledger.account and "startup" in r
-              and (r.get("pod") or {}).get("pod_id") == pod["id"]):
+              and res.get("account") == ledger.account and "startup" in r):
             # A finished autonomous pod whose self-deletion failed keeps billing until its deadman.
             from .api import load_hf_token
             from .hf_job import is_r2_output
@@ -349,8 +346,7 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             why = f"its run receipt has been terminal for {int(age // 60)} min"
             terminal_done = True
         elif (res.get("autonomous") and res.get("account") == ledger.account and startup_deadline
-              and now() >= startup_deadline and "startup" not in r
-              and (r.get("pod") or {}).get("pod_id") == pod["id"]):
+              and now() >= startup_deadline and "startup" not in r):
             state = observe_startup(api, pod["id"])
             if state == "running" and res.get("worker_receipt_required"):
                 from .api import load_hf_token
@@ -390,7 +386,7 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             record_startup(ledger, rid, pod["id"], state="startup_timeout")
         elif terminal_done:
             out(f"sweep: collect {rid} with collect-hf; provider billing settles its reservation")
-        elif rid and r is not None and "final" not in r:
+        elif "final" not in r:
             created = _parse_ts(pod.get("createdAt")) or _parse_ts(res.get("date")) or now()
             secs = max(0.0, (now() - created).total_seconds())
             rate = float(pod.get("cost") or (r.get("pod") or {}).get("usd_per_hr") or 0)

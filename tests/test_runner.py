@@ -642,17 +642,21 @@ class SweepTest(unittest.TestCase):
         self.ledger.reserve(rid("dddd"), pod_type="cpu3cx32", usd_est=12, host=host, pid=103, deadman_utc=earlier)
         self.ledger.reserve(rid("ffff"), pod_type="cpu3cx32", usd_est=12, host="other-mac", pid=102,
                             deadman_utc=later)
+        for suffix, pod_id in (("aaaa", "p1"), ("bbbb", "p2"), ("cccc", "p3"), ("dddd", "p4"), ("ffff", "p6")):
+            self.ledger.pod(rid(suffix), pod_id=pod_id)
         self.pod("p1", "heocr-cpu-" + rid("aaaa"))   # its run finished: orphan
         self.pod("p2", "heocr-cpu-" + rid("bbbb"))   # its runner is gone
         self.pod("p3", "heocr-cpu-" + rid("cccc"))   # live run: kept
-        self.pod("p4", "heocr-cpu-" + rid("dddd"))   # past its deadline
+        self.pod("p4", "heocr-renamed")              # past its deadline, even after a rename
         self.pod("p5", "heocr-gpu-" + rid("eeee"))   # not in the ledger
         self.pod("p6", "heocr-cpu-" + rid("ffff"))   # another machine's live run: kept
         self.pod("p7", "someone-elses-pod")          # not ours: untouched
-        killed = sweep(self.api, self.ledger, now=lambda: NOW, out=lambda *a: None, sleep=lambda s: None,
+        messages = []
+        killed = sweep(self.api, self.ledger, now=lambda: NOW, out=messages.append, sleep=lambda s: None,
                        pid_alive=lambda pid: pid == 103)
-        self.assertEqual(sorted(killed), ["p1", "p2", "p4", "p5"])
-        self.assertEqual(sorted(self.api.pods), ["p3", "p6", "p7"])
+        self.assertEqual(sorted(killed), ["p1", "p2", "p4"])
+        self.assertEqual(sorted(self.api.pods), ["p3", "p5", "p6", "p7"])
+        self.assertTrue(any("warning" in line and "p5" in line and "heocr-gpu-" in line for line in messages))
         swept = {e["run_id"][-4:]: e for e in self.ledger.events() if e.get("status") == "swept"}
         self.assertEqual(sorted(swept), ["bbbb", "dddd"])   # finals written for open runs only
         self.assertAlmostEqual(swept["bbbb"]["hours"], 2.0)  # from the pod's createdAt
@@ -660,13 +664,40 @@ class SweepTest(unittest.TestCase):
         self.assertEqual(self.ledger.month_to_date()["open_estimate"], 24)  # cccc and ffff
 
     def test_sweep_all_and_dry_run(self):
-        self.pod("p1", "heocr-cpu-20261118-100000-aaaa")
-        self.pod("p2", "other")
-        self.assertEqual(sweep(self.api, self.ledger, everything=True, dry_run=True, out=lambda *a: None), [])
-        self.assertIn("p1", self.api.pods)
-        self.assertEqual(sweep(self.api, self.ledger, everything=True, out=lambda *a: None,
-                               sleep=lambda s: None), ["p1"])
-        self.assertIn("p2", self.api.pods)
+        own_run = "20261118-100000-aaaa"
+        own_name = "heocr-cpu-" + own_run
+        reserve_only = "20261118-100000-bbbb"
+        other_run = "20261118-100000-cccc"
+        self.ledger.reserve(own_run, pod_type="cpu", usd_est=12, autonomous=True)
+        self.ledger.pod(own_run, pod_id="owned")
+        self.ledger.reserve(reserve_only, pod_type="cpu", usd_est=12)
+        other = Ledger(Path(self.tmp.name) / "other.jsonl", now=lambda: NOW)
+        other.reserve(other_run, pod_type="cpu", usd_est=12)
+        other.pod(other_run, pod_id="other-ledger")
+        self.pod("owned", own_name)
+        self.pod("same-name", own_name)
+        self.pod("reserve-only", "heocr-cpu-" + reserve_only)
+        self.pod("other-ledger", "heocr-hf-" + other_run)
+        self.pod("unrelated", "some-other-pod")
+        skipped = {"same-name", "reserve-only", "other-ledger"}
+        caller_events = self.ledger.events()
+        other_events = other.events()
+
+        messages = []
+        self.assertEqual(sweep(self.api, self.ledger, everything=True, dry_run=True, out=messages.append), [])
+        self.assertTrue(any("owned (" in line and "[dry run]" in line for line in messages))
+        self.assertEqual(self.api.terminated, [])
+        self.assertEqual(self.ledger.events(), caller_events)
+
+        messages.clear()
+        self.assertEqual(sweep(self.api, self.ledger, everything=True, out=messages.append,
+                               sleep=lambda s: None), ["owned"])
+        self.assertEqual(self.api.terminated, ["owned"])
+        self.assertEqual(set(self.api.pods), skipped | {"unrelated"})
+        for pod_id in skipped:
+            self.assertTrue(any("warning" in line and f"{pod_id} (" in line for line in messages), messages)
+        self.assertEqual(other.events(), other_events)
+        self.assertNotIn("final", self.ledger.runs()[reserve_only])
 
 
 if __name__ == "__main__":

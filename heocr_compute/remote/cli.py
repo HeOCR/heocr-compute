@@ -315,8 +315,8 @@ def main(argv=None) -> int:
     sp.add_argument("--month", help="YYYY-MM (default: this month, UTC)")
     sp.set_defaults(fn=cmd_spend)
 
-    sw = sub.add_parser("sweep", help="terminate orphaned heocr pods")
-    sw.add_argument("--all", action="store_true", help="every heocr pod, live runs included")
+    sw = sub.add_parser("sweep", help="clean up heocr pods recorded in the caller's ledger")
+    sw.add_argument("--all", action="store_true", help="include live runs recorded in the caller's ledger")
     sw.add_argument("--dry-run", action="store_true")
     sw.set_defaults(fn=cmd_sweep)
 
