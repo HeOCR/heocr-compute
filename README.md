@@ -24,7 +24,7 @@ heocr-remote quote --profile cpu                 # live price, worst case, the c
 heocr-remote smoke --dry-run                     # the whole check, no pod
 heocr-remote smoke                               # the smallest real run, at most $0.50; also proves the pod can remove itself
 heocr-remote spend                               # month to date
-heocr-remote sweep --dry-run                     # orphaned heocr pods
+heocr-remote sweep --dry-run                     # preview cleanup from your ledger
 ```
 
 ## Profiles
@@ -132,13 +132,14 @@ Month to date (UTC months) counts every final, plus the worst case of every rese
 
 ## The sweeper
 
-`heocr-remote sweep` terminates every pod named `heocr-…` that is:
-- not in this machine's ledger;
+`heocr-remote sweep` considers `heocr-…` pods whose exact RunPod pod IDs are recorded in the caller's ledger.
+It lists any other `heocr-…` pods with a warning and leaves them running. Eligible pods include those:
+
 - from a run that already finished;
 - past its run's deadline;
 - from a run whose runner process on this machine is gone.
 
-It writes the missing final record for each one. Every `run` sweeps first. `--all` also terminates live runs, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
+It writes any missing final record when it can settle the run. Every `run` sweeps first. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
 
 ## Credentials and the account
 

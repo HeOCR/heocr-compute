@@ -726,6 +726,7 @@ class HfTrainTest(unittest.TestCase):
         self.assertEqual(sweep(self.api, self.ledger, pid_alive=lambda _: False, out=lambda _: None), [])
         self.ledger.reserve(name.removeprefix("heocr-hf-"), autonomous=True, usd_est=0.5,
                             deadman_utc="2099-01-01T00:00:00+00:00")
+        self.ledger.pod(name.removeprefix("heocr-hf-"), pod_id="pod-example")
         self.assertEqual(sweep(self.api, self.ledger, pid_alive=lambda _: False, out=lambda _: None), [])
         self.api.terminate.assert_not_called()
 
