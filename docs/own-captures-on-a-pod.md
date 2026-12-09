@@ -22,3 +22,22 @@ python3 -m heocr_compute.remote run --profile cpu --vcpus 32 --manifest $R/manif
 - **Cost:** about $0.12 an hour at 4 vCPUs and about $1 an hour at 32. `--hours` bounds the worst case.
 - **A scorer instead of heocr:** change the one `xargs` line in `job.sh` (and `HEOCR_SPEC`/`MODEL` at the top). The scorer's code and gold must be in the run folder too (hard link them from an open root). Outputs are limited to logs and scores (`.json .tsv .txt .csv .log .md`).
 - **heocr version:** `HEOCR_SPEC='heocr==0.3.1'` in the environment of `job.sh` (set it in `--cmd`), or a wheel hard-linked into the run folder. `MODEL` is the `heocr --download-model` name (default `heocr_modern_measured`).
+
+## A run that doesn't need your computer until the end
+
+In the example above the local process watches the pod, and it ends the pod when it is stopped itself (a closed session, a restart). For a run that must go on without it, let the pod put its result into a private R2 bucket. The details, and what the credential file holds, are in [Autonomous private R2 archive return](autonomous-r2-archive.md).
+
+```sh
+pip install '.[r2]'
+python3 -m heocr_compute.remote run --profile cpu --vcpus 16 --manifest $R/manifest.json \
+   --cmd 'CORES=16 PACK=1 bash in/job.sh' --hours 3 --run-cap 4 \
+   --r2-archive-credentials "$R2_CREDENTIAL_FILE" --yes                 # gives the run id, then returns
+
+python3 -m heocr_compute.remote collect-archive RUN_ID \
+   --r2-archive-credentials "$R2_CREDENTIAL_FILE" --results ~/heocr-remote/results   # any time after the pod is gone
+```
+
+- **One file comes back:** `/heocr/out/output.tar`, uncompressed and at most 2 GiB. `PACK=1` makes the example's `job.sh` pack its logs and results into it, under `run/`. A job of your own needs the same last step.
+- **Time:** leave ten minutes of `--hours` for the upload.
+- **Size:** at least 4 vCPUs. Two are refused, because the pod's disk is too small.
+- **Until the pod has started, your computer is needed:** it waits for free vCPUs, stages the inputs and checks them. Once the command has returned, it can be closed.

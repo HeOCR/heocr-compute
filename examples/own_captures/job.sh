@@ -17,3 +17,7 @@ echo "start $(date -u +%FT%TZ) cores=$N nproc=$(nproc) online=$(getconf _NPROCES
 cat in/list.txt | xargs -P "$N" -I{} sh -c 'f="in/{}"; b=$(basename "$f"); /heocr/venv/bin/heocr "$f" -f json -o "out/json/${b}.json" -q 2> "out/json/${b}.err" || echo "failed $b" >> out/failed.txt'
 echo "end $(date -u +%FT%TZ) done=$(ls out/json/*.json 2>/dev/null | wc -l) failed=$(wc -l < out/failed.txt 2>/dev/null || echo 0)" >> out/run.log
 rm -f out/json/*.err 2>/dev/null; true
+# With --r2-archive-credentials only /heocr/out/output.tar comes back: PACK=1 puts everything above into it, under run/.
+if [ "${PACK:-0}" = 1 ]; then
+  rm -rf pack && mkdir -p pack/run && mv out/* pack/run/ && tar cf out/output.tar -C pack run
+fi
