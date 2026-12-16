@@ -297,9 +297,23 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
     return settled
 
 
+def protected(run: dict, now: dt.datetime) -> str | None:
+    """Why a pod must not be swept unless its run is named (``--force-run-id``): its run returns through R2 and ends
+    its own pod, or it is still starting (no startup receipt yet, before its startup deadline). Sessions share the
+    Mac's ledger, so another session's launcher may be gone while its pod is fine."""
+    res = run.get("reserve") or {}
+    if res.get("r2_archive"):
+        return "its run returns through R2 and ends its own pod"
+    startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
+    if "final" not in run and "startup" not in run and startup_deadline and now < startup_deadline:
+        return "it is still starting"
+    return None
+
+
 def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False, now=utcnow,
-          pid_alive=_pid_alive, out=print, sleep=time.sleep) -> list[str]:
-    """Sweep only pods whose exact provider IDs are recorded in this ledger."""
+          pid_alive=_pid_alive, out=print, sleep=time.sleep, force_run_ids=frozenset()) -> list[str]:
+    """Sweep only pods whose exact provider IDs are recorded in this ledger. Pods of R2-archive runs and pods still
+    starting are left alone unless ``force_run_ids`` names their runs, even with ``everything``."""
     host = socket.gethostname()
     runs_by_pod_id = {}
     for run in ledger.runs().values():
@@ -318,6 +332,11 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             continue
         rid = r["run_id"]
         res = r.get("reserve") or {}
+        spared = protected(r, now())
+        if spared and rid not in force_run_ids:
+            out(f"sweep: {pod_id} ({name}) left running: {spared}. To sweep it anyway: "
+                f"heocr-remote sweep --force-run-id {rid}")
+            continue
         deadline = _parse_ts(res.get("deadman_utc"))
         startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
         startup_timeout = False
@@ -537,7 +556,10 @@ class Runner:
 
     # -- the run -----------------------------------------------------------------------------------
     def run(self, spec: Spec) -> dict:
-        sweep(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, sleep=self.sleep, now=self.now)
+        # Report only: a launch never terminates pods. Sessions share this Mac's ledger, so a pod this sweep would end
+        # may be another session's, still starting or returning through R2. ``heocr-remote sweep`` ends pods.
+        self.out("sweep before launch: report only; `heocr-remote sweep` ends pods")
+        sweep(self.api, self.ledger, dry_run=True, out=self.out, sleep=self.sleep, now=self.now)
         settle_dead_reservations(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, now=self.now)
         entries, size = self.check_inputs(spec)
         self.out(f"inputs: {len(entries)} files, {size / (1 << 20):.1f} MB, hashes, open roots and local denylist checked")

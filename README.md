@@ -53,7 +53,7 @@ On the pod, the inputs are in `/heocr/in`. The job runs in `/heocr`, under `time
 
 `run` goes through these steps, and stops at the first that fails:
 
-1. **Sweep.** Terminate orphaned heocr pods (below).
+1. **Sweep report.** List the heocr pods that `heocr-remote sweep` would end (below). A launch never ends a pod: sessions on one machine share the ledger, so such a pod may be another session's.
 2. **Inputs.** Hash every manifest file again; a file that changed since the manifest stops the run. Check every file against the open roots and the local denylist (below).
 3. **Money.** The ledger lock serializes admission and accounts for each newly booked run.
    - read the live price and the account balance;
@@ -139,7 +139,12 @@ It lists any other `heocr-…` pods with a warning and leaves them running. Elig
 - past its run's deadline;
 - from a run whose runner process on this machine is gone.
 
-It writes any missing final record when it can settle the run. Every `run` sweeps first. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
+It leaves two kinds of pod running unless `--force-run-id RUN_ID` names their run, even with `--all`:
+
+- a pod whose run returns through R2 (`--r2-archive-credentials`): it ends itself;
+- a pod still starting: no startup receipt yet, before its run's startup deadline. A detached launcher exits after the launch, so "its runner is gone" does not mean the run is.
+
+It writes any missing final record when it can settle the run. Every `run` reports what a sweep would end, and ends nothing. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
 
 ## Credentials and the account
 
