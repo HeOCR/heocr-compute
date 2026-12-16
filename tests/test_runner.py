@@ -663,6 +663,56 @@ class SweepTest(unittest.TestCase):
         self.assertAlmostEqual(swept["bbbb"]["usd"], 1.92)
         self.assertEqual(self.ledger.month_to_date()["open_estimate"], 24)  # cccc and ffff
 
+    def test_cli_passes_exact_override_with_dry_run(self):
+        from heocr_compute.remote import cli
+        rid = "20261118-100000-aaaa"
+        with (mock.patch.object(cli, "_connect", return_value=(self.api, self.ledger)),
+              mock.patch.object(cli, "sweep", return_value=[]) as action,
+              mock.patch.object(cli, "settle_dead_reservations")):
+            self.assertEqual(cli.main(["sweep", "--dry-run", "--all", "--force-run-id", rid]), 0)
+        action.assert_called_once_with(self.api, self.ledger, everything=True, dry_run=True, force_run_id=rid)
+
+    def test_archive_and_startup_protection_precedes_all_and_deadlines(self):
+        earlier = (NOW - dt.timedelta(minutes=1)).isoformat()
+        archive, started, other = ["20261118-100000-" + c * 4 for c in "abc"]
+        for rid in (archive, started, other):
+            extra = {"r2_archive": {}} if rid == archive else {}
+            self.ledger.reserve(rid, pod_type="cpu3cx32", usd_est=1, deadman_utc=earlier, **extra)
+            self.ledger.pod(rid, pod_id=rid[-4:])
+            self.pod(rid[-4:], "heocr-cpu-" + rid)
+        self.ledger.append({"event": "startup", "run_id": started, "pod_id": "bbbb", "status": "running"})
+        self.ledger.final(started, pod_type="cpu3cx32", hours=1, usd=1, status="ok")
+        self.pod("unknown", "heocr-cpu-" + archive)
+        messages = []
+
+        def run(**kwargs):
+            return sweep(self.api, self.ledger, now=lambda: NOW, out=messages.append,
+                         sleep=lambda _: None, **kwargs)
+
+        self.assertEqual(run(everything=True, force_run_id=archive[:-1]), [])
+        self.assertEqual(run(everything=True, dry_run=True), [])
+        self.assertEqual(sum("protected run" in message for message in messages), 2)
+        self.assertEqual(run(force_run_id=archive, dry_run=True), [])
+        self.assertEqual(self.api.terminated, [])
+        self.assertEqual(run(force_run_id=archive), ["aaaa"])
+        self.assertEqual(run(everything=True), ["cccc"])
+        self.assertEqual(run(), [])
+        self.assertEqual(run(everything=True, force_run_id=started), ["bbbb"])
+        self.assertEqual(set(self.api.pods), {"unknown"})
+
+    def test_sweep_rechecks_startup_before_termination(self):
+        rid = "20261118-100000-aaaa"
+        self.ledger.reserve(rid, pod_type="cpu3cx32", usd_est=1)
+        self.ledger.pod(rid, pod_id="p1")
+        self.pod("p1", "heocr-cpu-" + rid)
+
+        def record_during_scan(message):
+            if "--all" in message:
+                self.ledger.append({"event": "startup", "run_id": rid, "pod_id": "p1", "status": "running"})
+
+        self.assertEqual(sweep(self.api, self.ledger, everything=True, out=record_during_scan), [])
+        self.assertEqual(self.api.terminated, [])
+
     def test_sweep_all_and_dry_run(self):
         own_run = "20261118-100000-aaaa"
         own_name = "heocr-cpu-" + own_run

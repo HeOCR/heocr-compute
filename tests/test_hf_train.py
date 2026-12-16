@@ -520,19 +520,22 @@ class HfTrainTest(unittest.TestCase):
         self.api.get_pod.return_value = None
         return run_id
 
-    def test_sweep_terminates_finished_pod_after_terminal_receipt_grace(self):
+    def test_targeted_sweep_checks_terminal_receipt_grace(self):
         now = dt.datetime(2099, 1, 1, 2, tzinfo=dt.timezone.utc)
         run_id = self._started_autonomous_run(now)
+        with patch.object(hf_train, "terminal_receipt_age") as age_check:
+            self.assertEqual(sweep(self.api, self.ledger, now=lambda: now, out=lambda _: None), [])
+            age_check.assert_not_called()
         for age in (None, hf_train.TERMINAL_GRACE_SECONDS - 1):
             with patch.object(hf_train, "terminal_receipt_age", return_value=age):
-                self.assertEqual(sweep(self.api, self.ledger, now=lambda: now, out=lambda _: None), [])
+                self.assertEqual(sweep(self.api, self.ledger, force_run_id=run_id, now=lambda: now, out=lambda _: None), [])
         with patch.object(hf_train, "terminal_receipt_age", side_effect=ValueError):
-            self.assertEqual(sweep(self.api, self.ledger, now=lambda: now, out=lambda _: None), [])
+            self.assertEqual(sweep(self.api, self.ledger, force_run_id=run_id, now=lambda: now, out=lambda _: None), [])
         self.api.terminate.assert_not_called()
         with patch.object(hf_train, "terminal_receipt_age", return_value=hf_train.TERMINAL_GRACE_SECONDS + 1):
-            self.assertEqual(sweep(self.api, self.ledger, dry_run=True, now=lambda: now, out=lambda _: None), [])
+            self.assertEqual(sweep(self.api, self.ledger, force_run_id=run_id, dry_run=True, now=lambda: now, out=lambda _: None), [])
             self.api.terminate.assert_not_called()
-            self.assertEqual(sweep(self.api, self.ledger, now=lambda: now, out=lambda _: None), ["pod-example"])
+            self.assertEqual(sweep(self.api, self.ledger, force_run_id=run_id, now=lambda: now, out=lambda _: None), ["pod-example"])
         self.api.terminate.assert_called_once_with("pod-example")
         self.assertNotIn("final", self.ledger.runs()[run_id])  # collect-hf settles provider billing
 

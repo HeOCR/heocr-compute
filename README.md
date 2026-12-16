@@ -139,7 +139,9 @@ It lists any other `heocr-…` pods with a warning and leaves them running. Elig
 - past its run's deadline;
 - from a run whose runner process on this machine is gone.
 
-It writes any missing final record when it can settle the run. Every `run` sweeps first. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
+An R2 archive reservation or a recorded startup protects the run even after the deadline, on automatic pre-launch sweeps, and with `--all`. The sweeper rechecks the ledger before termination.
+
+Preview with `heocr-remote sweep --dry-run`. Adding `--force-run-id RUN_ID` restricts selection to one exact ledger run and lifts only that run's protection. Normal eligibility still applies. Adding `--all` includes live runs within that selection. A matching pod name alone never proves ownership.
 
 ## Credentials and the account
 

@@ -297,9 +297,14 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
     return settled
 
 
-def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False, now=utcnow,
+def _protected_from_sweep(run):
+    return "startup" in run or "r2_archive" in (run.get("reserve") or {})
+
+
+def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False,
+          force_run_id: str | None = None, now=utcnow,
           pid_alive=_pid_alive, out=print, sleep=time.sleep) -> list[str]:
-    """Sweep only pods whose exact provider IDs are recorded in this ledger."""
+    """Limit any protection override to one exact run in this ledger."""
     host = socket.gethostname()
     runs_by_pod_id = {}
     for run in ledger.runs().values():
@@ -317,6 +322,11 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             out(f"sweep: warning: {pod_id} ({name}) is absent from the caller's ledger. Leaving it running.")
             continue
         rid = r["run_id"]
+        if force_run_id is not None and rid != force_run_id:
+            continue
+        if _protected_from_sweep(r) and force_run_id != rid:
+            out(f"sweep: protected run {rid} ({pod_id}) has an R2 archive or recorded startup. Skipping.")
+            continue
         res = r.get("reserve") or {}
         deadline = _parse_ts(res.get("deadman_utc"))
         startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
@@ -376,6 +386,14 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             continue
         out(f"sweep: {pod.get('id')} ({name}): {why}" + (" [dry run]" if dry_run else ""))
         if dry_run:
+            continue
+        # A launcher may have recorded startup while the provider was queried.
+        latest = ledger.runs().get(rid)
+        if not latest or (latest.get("pod") or {}).get("pod_id") != pod_id:
+            out(f"sweep: pod binding changed for run {rid}. Skipping.")
+            continue
+        if _protected_from_sweep(latest) and force_run_id != rid:
+            out(f"sweep: run {rid} became protected. Skipping.")
             continue
         ok = terminate_confirmed(api, pod["id"], sleep=sleep)
         if not ok:
