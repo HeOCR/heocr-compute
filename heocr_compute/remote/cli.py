@@ -7,7 +7,7 @@
     heocr-remote smoke [--dry-run]
     heocr-remote policy [PATH ...]
     heocr-remote spend [--month YYYY-MM]
-    heocr-remote sweep [--all] [--dry-run]
+    heocr-remote sweep [--all] [--dry-run] [--force-run-id RUN_ID ...]
 """
 from __future__ import annotations
 
@@ -187,7 +187,7 @@ def cmd_spend(a):
 
 def cmd_sweep(a):
     api, led = _connect()
-    killed = sweep(api, led, everything=a.all, dry_run=a.dry_run)
+    killed = sweep(api, led, everything=a.all, dry_run=a.dry_run, force_run_ids=frozenset(a.force_run_id or ()))
     print(f"sweep: {len(killed)} pods terminated")
     settle_dead_reservations(api, led, dry_run=a.dry_run)
 
@@ -318,6 +318,8 @@ def main(argv=None) -> int:
     sw = sub.add_parser("sweep", help="clean up heocr pods recorded in the caller's ledger")
     sw.add_argument("--all", action="store_true", help="include live runs recorded in the caller's ledger")
     sw.add_argument("--dry-run", action="store_true")
+    sw.add_argument("--force-run-id", action="append", metavar="RUN_ID",
+                    help="also sweep this run's pod if it is still starting or returns through R2 (repeatable)")
     sw.set_defaults(fn=cmd_sweep)
 
     a = ap.parse_args(argv)

@@ -220,6 +220,19 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.api.terminated, ["pod1"])
         self.assertEqual(self.final()[0]["status"], "error")
 
+    def test_a_launch_never_terminates_other_pods(self):
+        # Sessions share the ledger: a pod past its deadline here may be another session's. A launch only reports it.
+        old = "20261118-090000-aaaa"
+        self.ledger.reserve(old, pod_type="cpu3cx32", usd_est=12, deadman_utc=(NOW - dt.timedelta(minutes=1)).isoformat())
+        self.ledger.pod(old, pod_id="old-pod")
+        self.api.pods["old-pod"] = {"id": "old-pod", "name": "heocr-cpu-" + old, "cost": 0.96, "createdAt": NOW.isoformat(),
+                                    "status": "RUNNING", "gpu": None, "cpu": {"vcpuCount": 2}}
+        res = self.make(FakeRemote(dict(OUT))).run(self.spec())
+        self.assertEqual(res["status"], "ok", res)
+        self.assertNotIn("old-pod", self.api.terminated)
+        self.assertIn("old-pod", self.api.pods)
+        self.assertNotIn("final", self.ledger.runs()[old])
+
     def test_end_to_end(self):
         remote = FakeRemote(dict(OUT))
         res = self.make(remote).run(self.spec())
@@ -662,6 +675,42 @@ class SweepTest(unittest.TestCase):
         self.assertAlmostEqual(swept["bbbb"]["hours"], 2.0)  # from the pod's createdAt
         self.assertAlmostEqual(swept["bbbb"]["usd"], 1.92)
         self.assertEqual(self.ledger.month_to_date()["open_estimate"], 24)  # cccc and ffff
+
+    def starting(self, suffix, **reserve):
+        """A detached autonomous run of another session on this Mac: its launcher has exited, its pod is starting."""
+        import socket
+        rid = "20261118-115500-" + suffix
+        self.ledger.reserve(rid, pod_type="cpu3cx32", usd_est=12, host=socket.gethostname(), pid=4242, autonomous=True,
+                            account=self.ledger.account, deadman_utc=(NOW + dt.timedelta(hours=5)).isoformat(),
+                            startup_deadline_utc=(NOW + dt.timedelta(minutes=10)).isoformat(), **reserve)
+        self.ledger.pod(rid, pod_id="pod-" + suffix)
+        self.pod("pod-" + suffix, "heocr-cpu-" + rid)
+        return rid
+
+    def test_an_r2_archive_pod_in_startup_is_left_running(self):
+        rid = self.starting("arch", r2_archive={"bucket": "invented-bucket"})
+        messages = []
+        for everything in (False, True):
+            self.assertEqual(sweep(self.api, self.ledger, everything=everything, now=lambda: NOW, out=messages.append,
+                                   sleep=lambda s: None, pid_alive=lambda pid: False), [])
+        self.assertEqual(self.api.terminated, [])
+        self.assertTrue(any("pod-arch" in line and f"--force-run-id {rid}" in line for line in messages), messages)
+        # After its startup too: it returns through R2 and ends its own pod.
+        later = NOW + dt.timedelta(minutes=20)
+        self.assertEqual(sweep(self.api, self.ledger, now=lambda: later, out=lambda _: None, sleep=lambda s: None,
+                               pid_alive=lambda pid: False), [])
+        self.assertEqual(sweep(self.api, self.ledger, now=lambda: NOW, out=lambda _: None, sleep=lambda s: None,
+                               pid_alive=lambda pid: False, force_run_ids={rid}), ["pod-arch"])
+
+    def test_another_sessions_starting_pod_is_left_running(self):
+        rid = self.starting("live")
+        for everything in (False, True):
+            self.assertEqual(sweep(self.api, self.ledger, everything=everything, now=lambda: NOW, out=lambda _: None,
+                                   sleep=lambda s: None, pid_alive=lambda pid: False), [])
+        self.assertEqual(self.api.terminated, [])
+        self.assertNotIn("final", self.ledger.runs()[rid])
+        self.assertEqual(sweep(self.api, self.ledger, everything=True, now=lambda: NOW, out=lambda _: None,
+                               sleep=lambda s: None, pid_alive=lambda pid: False, force_run_ids={rid}), ["pod-live"])
 
     def test_sweep_all_and_dry_run(self):
         own_run = "20261118-100000-aaaa"
