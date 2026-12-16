@@ -176,7 +176,7 @@ def trainable_groups(model):
     return groups
 
 
-def checkpoint_diff(base_path, candidate_path, groups):
+def trainable_diff(base_path, candidate_path, groups):
     """Compare the saved tensors and reject unexpected or missing updates."""
     import torch
     from safetensors import safe_open
@@ -207,7 +207,14 @@ def checkpoint_diff(base_path, candidate_path, groups):
             rows[key] = {"group": group, "changed_elements": count, "max_abs_delta": maximum}
     if not all(changed.values()):
         raise ValueError(f"P3 trainable group did not move: {changed}")
+    return {"changed_tensors_by_group": changed, "trainable_tensors": rows, "frozen_changes": 0}
+
+
+def checkpoint_diff(base_path, candidate_path, groups):
+    """P3 also requires movement of both box subheads."""
+    difference = trainable_diff(base_path, candidate_path, groups)
+    rows = difference["trainable_tensors"]
     for subhead in ("_bbox_decoder._bbox_embed.", "_bbox_decoder._class_embed."):
         if not any(key.startswith(subhead) and row["changed_elements"] for key, row in rows.items()):
             raise ValueError(f"P3 box subhead did not move: {subhead}")
-    return {"changed_tensors_by_group": changed, "trainable_tensors": rows, "frozen_changes": 0}
+    return difference
