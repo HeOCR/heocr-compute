@@ -88,7 +88,10 @@ def _spec(a, p: profiles.Profile, manifest_path, root, cmd, run_cap) -> Spec:
                 dry_run=a.dry_run, yes=a.yes,
                 capacity_wait_hours=getattr(a, "capacity_wait_hours", DEFAULT_CAPACITY_WAIT_HOURS),
                 archive_credentials=getattr(a, "r2_archive_credentials", None),
-                archive_train_pins=getattr(a, "r2_train_pins", None))
+                archive_train_pins=getattr(a, "r2_train_pins", None),
+                write_prefix=getattr(a, "r2_write_prefix", None),
+                write_credentials=getattr(a, "r2_write_credentials", None),
+                max_shards=getattr(a, "r2_max_shards", 64))
 
 
 def _report(res) -> int:
@@ -109,7 +112,8 @@ def cmd_collect_archive(a):
     from .r2_archive import collect
 
     api, ledger = _connect()
-    return collect(api, ledger, a.run_id, a.r2_archive_credentials, Path(a.results).expanduser())
+    return collect(api, ledger, a.run_id, a.r2_archive_credentials, Path(a.results).expanduser(),
+                   write_credentials=a.r2_write_credentials)
 
 
 def cmd_render(a):
@@ -247,6 +251,14 @@ def main(argv=None) -> int:
                    help="launch an autonomous private R2 return of out/output.tar using a mode-600 credential file")
     r.add_argument("--r2-train-pins", type=Path,
                    help="exact approved R2 TRAIN archive pins for autonomous archive runs")
+    r.add_argument("--r2-write-prefix", metavar="BUCKET/PREFIX/",
+                   help="opt-in, archive runs only: upload each tar the job moves into out/shards/ straight to "
+                        "BUCKET/PREFIX/<run_id>/ with a SHA-256 manifest (create-only presigned URLs, no pod credential)")
+    r.add_argument("--r2-write-credentials", type=Path,
+                   help="mode-600 bucket-scoped credential for --r2-write-prefix (heocr-train-private: the local "
+                        "Cloudflare token by default)")
+    r.add_argument("--r2-max-shards", type=int, default=64,
+                   help="shard URLs to sign, at most 1024; each shard up to 4 GiB (default 64)")
     run_flags(r)
     r.set_defaults(fn=cmd_run)
 
@@ -301,6 +313,8 @@ def main(argv=None) -> int:
     archive.set_defaults(fn=cmd_collect_archive)
     archive.add_argument("run_id")
     archive.add_argument("--r2-archive-credentials", type=Path, required=True)
+    archive.add_argument("--r2-write-credentials", type=Path,
+                         help="the run's --r2-write-credentials, to read its shard manifest back")
     archive.add_argument("--results", default="~/heocr-remote/results")
 
     s = sub.add_parser("smoke", help=f"the smallest end-to-end run (capped at ${SMOKE_CAP_USD:.2f})")

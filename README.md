@@ -83,6 +83,24 @@ Before reserving a CPU pod, `run`, `render-lines`, and `hf-train` check the 64-v
 
 CPU launches wait in the local queue by default while the account is full. The launcher records the wait in the ledger, logs each shortage, and rechecks about every five minutes. `heocr-remote spend` shows current waiters. Use `--max-wait HOURS` to override the default six hours or `--no-wait-for-capacity` for an immediate refusal. Keep the launcher running while queued. The ledger lock is free between checks. The launcher checks live budget and capacity before reserving, and the pod wall limit starts at launch. Account verification and budget errors stop the launch immediately.
 
+## Large returns: shards straight to R2
+
+An autonomous archive run (`--r2-archive-credentials`) returns one `out/output.tar` of at most 2 GiB. For bigger outputs, such as a render of many GB, add `--r2-write-prefix BUCKET/PREFIX/`. It is off by default.
+
+```sh
+heocr-remote run --profile cpu --manifest render.json --hours 20 \
+  --r2-archive-credentials ~/.config/heocr/r2-heocr-runs.env \
+  --r2-write-prefix heocr-train-private/invented-render/ --r2-max-shards 64 \
+  --cmd 'bash in/render.sh'   # moves each finished tar into out/shards/
+```
+
+- **The job** writes each shard under a name starting with a dot, then renames it into `/heocr/out/shards/NAME.tar`: an uncompressed tar of at most 4 GiB with safe member names. A shard is taken only once it has been renamed in.
+- **The pod's supervisor** checks every 10 s and uploads each finished shard to `PREFIX/RUN_ID/shard-NNNNN.tar`, in name order. It confirms the upload by `HEAD` (length and MD5 ETag) and then deletes the local copy, so the pod's disk holds only shards not yet uploaded. When the job ends, it uploads the rest. It then writes `PREFIX/RUN_ID/shards.json`, which lists each shard's source name, key, size, SHA-256 and MD5. If the job wrote no `out/output.tar`, its small return holds `job.log` and `shards.json`. A job that fails, writes more shards than were signed, or leaves anything else in `out/shards/` fails the run, and nothing further is uploaded.
+- **The pod holds no credential.** This machine signs a create-only `PUT` and a `HEAD` for each of the run's keys (`--r2-max-shards`, at most 1024, 64 by default), valid only for the run. A key is never overwritten. The signing key stays here:
+  - for `heocr-train-private`, the local Cloudflare token that already signs training outputs;
+  - for any other bucket, a mode-600, bucket-scoped `--r2-write-credentials` file, in the same format as the archive credentials.
+- **`collect-archive RUN_ID`**, after the pod is gone, also reads `shards.json` back. It checks it against the reserved run, pod, bucket and prefix, confirms every shard by `HEAD`, and saves the manifest next to the archive. Pass `--r2-write-credentials` if the run used one.
+
 ## CPU line rendering
 
 Use the [bounded line-render template](docs/line-render-pilot.md) to render pinned open training text on a CPU pod and publish the verified artifacts to an existing private HeOCR dataset. The HF credential stays on the machine running `heocr-remote`.

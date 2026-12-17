@@ -136,6 +136,9 @@ class Spec:
     capacity_wait_hours: float | None = DEFAULT_CAPACITY_WAIT_HOURS
     archive_credentials: Path | None = None  # optional run-scoped, autonomous R2 archive
     archive_train_pins: Path | None = None
+    write_prefix: str | None = None        # opt-in: shards straight to BUCKET/PREFIX/<run_id>/ (archive runs only)
+    write_credentials: Path | None = None
+    max_shards: int = 64
 
 
 def new_run_id(now: dt.datetime) -> str:
@@ -566,6 +569,9 @@ class Runner:
         archive = None
         if spec.archive_train_pins and not spec.archive_credentials:
             raise Refused("R2 TRAIN pins require autonomous R2 archive return")
+        if (spec.write_prefix or spec.write_credentials) and not spec.archive_credentials:
+            raise Refused("--r2-write-prefix needs the autonomous R2 archive return (--r2-archive-credentials)")
+        shards = None
         pins = []
         if spec.archive_credentials:
             from .r2_archive import ArchiveStore, train_inputs, train_input_urls
@@ -577,6 +583,12 @@ class Runner:
             if not math.isfinite(spec.hours) or not PULL_RESERVE < spec.hours * 3600 <= 23 * 3600:
                 raise Refused("archive runs must leave at least ten minutes for R2 verification and fit within 23 hours")
             archive = ArchiveStore(spec.archive_credentials, int(spec.max_pull_gb * (1 << 30)))
+            if spec.write_prefix:
+                from .r2_archive import ShardStore
+
+                shards = ShardStore(archive.scope["account"], spec.write_prefix, spec.max_shards, spec.write_credentials)
+                self.out(f"R2 shards: up to {spec.max_shards} create-only objects under "
+                         f"{shards.scope['bucket']}/{shards.scope['prefix']}<run_id>/ plus a SHA-256 manifest")
             if spec.archive_train_pins:
                 pins = train_inputs(spec.archive_train_pins, spec.policy or Policy.load(),
                                     max_bytes=int(spec.max_upload_gb * (1 << 30)) - size)
@@ -592,6 +604,9 @@ class Runner:
                 self.out(f"dry run: would run under timeout {self._job_seconds(spec):.0f}s: {spec.cmd}")
                 if archive:
                     self.out("dry run: would stage one autonomous R2 archive and a SHA-256 manifest")
+                if shards:
+                    self.out(f"dry run: would sign {spec.max_shards} shard PUTs under "
+                             f"{shards.scope['bucket']}/{shards.scope['prefix']}{run_id}/")
                 return {"run_id": run_id, "status": "dry_run", "quote": q.__dict__}
             if waited:
                 manifest.verify_local(entries, spec.root, spec.policy or Policy.load())
@@ -600,11 +615,14 @@ class Runner:
                 lifetime = math.ceil(spec.hours * 3600) + 900
                 now = self.now()
                 archive_return = (archive.scope, archive.urls(run_id, lifetime, now),
-                                  pins, train_input_urls(pins, lifetime=lifetime, now=now))
+                                  pins, train_input_urls(pins, lifetime=lifetime, now=now),
+                                  shards and {"scope": shards.scope, "urls": shards.urls(run_id, lifetime, now)})
             guard_seconds = 0 if spec.render_bundle or archive else DEADMAN_GRACE + budget.STARTUP_HOURS * 3600
             deadman = self.now() + dt.timedelta(hours=spec.hours, seconds=guard_seconds)
             transport = {"autonomous": True, "r2_archive": archive.scope,
                          "output": {"transport": "r2"}} if archive else {}
+            if shards:
+                transport["r2_shards"] = shards.scope
             self.ledger.reserve(run_id, profile=spec.profile.name, pod_type=spec.profile.pod_type,
                                 vcpus=spec.profile.vcpus, usd_est=q.usd_est, hours_max=q.hours,
                                 host=socket.gethostname(), deadman_utc=deadman.isoformat(timespec="seconds"), **transport)
@@ -816,7 +834,7 @@ class Runner:
             raise RunFailed(f"the job could not be started over SSH in {START_TRIES} tries")
 
     def _launch_archive(self, remote, spec, run_id, pod_id, deadline, transport):
-        scope, urls, pins, input_urls = transport
+        scope, urls, pins, input_urls, shards = transport
         seconds = int(deadline - self.clock() - PULL_RESERVE)
         if seconds < 1:
             raise DeadlineExceeded("no time left after reserving the R2 verification allowance")
@@ -832,6 +850,8 @@ class Runner:
                     "seconds": seconds, "cmd": spec.cmd}
         if pins:
             settings.update(inputs=pins, input_urls=input_urls)
+        if shards:
+            settings["shards"] = shards
         try:
             result = remote.run("umask 077; cat > /heocr/.archive-secret", input=json.dumps(settings),
                                 timeout=_remaining(self.clock, deadline, 60), check=False)

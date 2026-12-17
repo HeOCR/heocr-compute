@@ -233,6 +233,56 @@ class RunnerTest(unittest.TestCase):
         self.assertIn("old-pod", self.api.pods)
         self.assertNotIn("final", self.ledger.runs()[old])
 
+    def test_a_launch_ends_only_its_own_pod_whatever_the_ledger_says_of_others(self):
+        # Every reason a sweep has to end a pod (past its deadline, finished, its runner gone, even --all) holds for a
+        # pod of another run here. A launch that fails still ends exactly the pod it created, and nothing else.
+        others = {"20261118-090000-aaaa": dict(deadman_utc=(NOW - dt.timedelta(minutes=1)).isoformat()),
+                  "20261118-090000-bbbb": dict(host=runner.socket.gethostname(), pid=999999),
+                  "20261118-090000-cccc": dict()}
+        for rid, extra in others.items():
+            self.ledger.reserve(rid, pod_type="cpu3cx32", usd_est=1, **extra)
+            self.ledger.pod(rid, pod_id="pod-" + rid[-4:])
+            self.api.pods["pod-" + rid[-4:]] = {"id": "pod-" + rid[-4:], "name": "heocr-cpu-" + rid, "cost": 0.96,
+                                                "createdAt": NOW.isoformat(), "status": "RUNNING", "gpu": None,
+                                                "cpu": {"vcpuCount": 2}}
+        self.ledger.final("20261118-090000-cccc", pod_type="cpu3cx32", hours=0.1, usd=0.1, status="ok")
+        remote = FakeRemote(dict(OUT))
+        remote.fail_on = "sha256sum -c"
+        res = self.make(remote).run(self.spec())
+        self.assertEqual(self.api.terminated, [res["pod_id"]])
+        self.assertTrue(all("pod-" + rid[-4:] in self.api.pods for rid in others))
+
+    def test_write_prefix_needs_the_archive_return(self):
+        with self.assertRaisesRegex(Refused, "--r2-archive-credentials"):
+            self.make(FakeRemote(dict(OUT))).run(self.spec(write_prefix="heocr-train-private/invented/"))
+
+    def test_write_prefix_signs_shards_into_the_secret_and_records_only_the_scope(self):
+        remote = FakeRemote(dict(OUT))
+        remote_commands = remote.run
+
+        def capture(command, input=None, **kwargs):
+            if "cat > /heocr/.archive-secret" in command:
+                remote.secret = json.loads(input)
+            return remote_commands(command, input=input, **kwargs)
+
+        remote.run = capture
+        scope = {"account": "a" * 32, "bucket": "heocr-train-private", "prefix": "invented/", "max_shards": 8}
+        with mock.patch("heocr_compute.remote.r2_archive.ArchiveStore") as store, \
+                mock.patch("heocr_compute.remote.r2_archive.ShardStore") as shards:
+            store.return_value.scope = {"account": "a" * 32, "bucket": "invented-archive", "max_bytes": 1 << 30}
+            store.return_value.urls.return_value = {}
+            shards.return_value.scope = scope
+            shards.return_value.urls.return_value = {"shard-00000.tar": "presigned-shard-secret"}
+            result = self.make(remote).run(self.spec(archive_credentials=self.inputs.parent / "c.env",
+                                                     write_prefix="heocr-train-private/invented/", max_shards=8))
+        self.assertEqual(result["status"], "archive_running", result)
+        self.assertEqual(shards.call_args.args, ("a" * 32, "heocr-train-private/invented/", 8, None))
+        self.assertEqual(remote.secret["shards"], {"scope": scope, "urls": {"shard-00000.tar": "presigned-shard-secret"}})
+        state = self.ledger.runs()[result["run_id"]]
+        self.assertEqual(state["reserve"]["r2_shards"], scope)
+        self.assertNotIn("presigned-shard-secret", json.dumps(state))
+        self.assertFalse(any("presigned-shard-secret" in cmd for cmd in remote.commands))
+
     def test_end_to_end(self):
         remote = FakeRemote(dict(OUT))
         res = self.make(remote).run(self.spec())
