@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
-from . import budget, hf_job, r2_input, r2_output
+from . import budget, hf_job, r2_input, r2_output, train_gate
 from .api import RunPodError, load_hf_token
 from .policy import Policy, Refused
 from .runner import (DEFAULT_CAPACITY_WAIT_HOURS, HF_PROFILE_MARKER, Runner, new_run_id, observe_startup, pod_name,
@@ -194,6 +194,9 @@ def launch(a, profile, api, ledger):
                 raise ValueError("install the Hub client with pip install '.[render]'") from None
     url_seconds = max(startup_minutes * 60, a.hours * 3600 if require_worker_receipt else 0)
     urls = r2_input.read_urls(job, os.environ.get(r2_input.ENV), now=runner.now(), min_remaining=url_seconds)
+    gate = lambda: train_gate.check(lists=getattr(a, "train_list", None) or (), pins=job["inputs"], nc=getattr(a, "train_nc", False),
+                                    sign=lambda pin: urls[pin["target"]])
+    train_check = gate()
     run_id = new_run_id(runner.now())
     name = pod_name(HF_PROFILE_MARKER, run_id)
     spec = SimpleNamespace(profile=profile, hours=a.hours, run_cap=a.run_cap, month_cap=a.month_cap,
@@ -210,6 +213,7 @@ def launch(a, profile, api, ledger):
             return 0
         if waited:
             check_hub_inputs(job)
+            train_check = gate()
         reserved = runner.now()
         put_env = r2.put_urls(job, run_id, now=reserved, min_remaining=a.hours * 3600) if r2 is not None else None
         if urls:
@@ -225,7 +229,7 @@ def launch(a, profile, api, ledger):
                        usd_est=quote.usd_est, hours_max=quote.hours, deadman_utc=deadline.isoformat(),
                        startup_deadline_utc=startup_deadline.isoformat(), autonomous=True,
                        output=job["output"], job_sha256=a.approved_sha256, clean_sha256=job["clean_sha256"],
-                       snapshots=job["snapshots"], **telemetry)
+                       snapshots=job["snapshots"], purpose="train", train_check=train_check, **telemetry)
     env = {
         "HEOCR_HF_JOB": raw.decode("utf-8"),
         "HEOCR_HF_JOB_SHA256": a.approved_sha256,

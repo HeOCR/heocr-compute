@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from . import budget, manifest, profiles, render_job
+from . import budget, manifest, profiles, render_job, train_gate
 from .api import RunPodError
 from .ledger import Ledger, pid_alive as _pid_alive, utcnow
 from .policy import Policy, Refused
@@ -139,6 +139,9 @@ class Spec:
     write_prefix: str | None = None        # opt-in: shards straight to BUCKET/PREFIX/<run_id>/ (archive runs only)
     write_credentials: Path | None = None
     max_shards: int = 64
+    purpose: str | None = None             # "train" or "other"; a run that does not say is refused
+    train_lists: tuple = ()                # TARGET.tar:MEMBER of an R2 pin; checked by train_gate.py
+    train_nc: bool = False                 # the model's licence is non-commercial
 
 
 def new_run_id(now: dt.datetime) -> str:
@@ -593,6 +596,7 @@ class Runner:
                 pins = train_inputs(spec.archive_train_pins, spec.policy or Policy.load(),
                                     max_bytes=int(spec.max_upload_gb * (1 << 30)) - size)
                 self.out(f"R2 inputs: {len(pins)} approved archive pins checked against the local denylist")
+        train_check = self.check_training(spec, entries, pins)
         run_id = new_run_id(self.now())
         name = pod_name(ARCHIVE_PROFILE_MARKER if archive else spec.profile.name, run_id)
         with self.launch_slot(spec, run_id) as (q, waited):
@@ -610,6 +614,7 @@ class Runner:
                 return {"run_id": run_id, "status": "dry_run", "quote": q.__dict__}
             if waited:
                 manifest.verify_local(entries, spec.root, spec.policy or Policy.load())
+                train_check = self.check_training(spec, entries, pins)   # the registry may have moved on
             archive_return = None
             if archive:
                 lifetime = math.ceil(spec.hours * 3600) + 900
@@ -623,12 +628,37 @@ class Runner:
                          "output": {"transport": "r2"}} if archive else {}
             if shards:
                 transport["r2_shards"] = shards.scope
+            transport["purpose"] = spec.purpose
+            if train_check:
+                transport["train_check"] = train_check
             self.ledger.reserve(run_id, profile=spec.profile.name, pod_type=spec.profile.pod_type,
                                 vcpus=spec.profile.vcpus, usd_est=q.usd_est, hours_max=q.hours,
                                 host=socket.gethostname(), deadman_utc=deadman.isoformat(timespec="seconds"), **transport)
         if archive_return is None:
             return self._execute(spec, entries, run_id, name, q)
         return self._execute(spec, entries, run_id, name, q, archive_return=archive_return)
+
+    def check_training(self, spec: Spec, entries, pins) -> dict | None:
+        """Before any pod: a training run's lists must pass the TRAIN registry's checker (train_gate.py)."""
+        files = [Path(spec.root) / e.path for e in entries]
+        if spec.purpose == "other":
+            if spec.train_lists or spec.train_nc:
+                raise Refused("--train-list and --train-nc belong to --purpose train")
+            train_gate.refuse_hidden_training(spec.cmd, files)
+            return None
+        if spec.purpose != "train":
+            raise Refused("say what the run is: --purpose train or --purpose other")
+        if not spec.train_lists:
+            raise Refused("a training run must name its list in the R2 pins: --train-list TARGET.tar:MEMBER")
+        train_gate.require_mention(spec.train_lists, spec.cmd, files)
+
+        def sign(pin):
+            from .r2_archive import train_input_urls
+
+            return train_input_urls([pin], lifetime=900, now=self.now())[pin["target"]]
+
+        return train_gate.check(lists=spec.train_lists, pins=pins, sign=sign, nc=spec.train_nc, out=self.out,
+                                local=[f for f in files if train_gate.is_row_list(f)])
 
     def _job_seconds(self, spec: Spec) -> float:
         return max(60.0, spec.hours * 3600 - PULL_RESERVE)

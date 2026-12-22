@@ -134,7 +134,9 @@ OUT = {
 }
 
 
-class RunnerTest(unittest.TestCase):
+class RunnerCase(unittest.TestCase):
+    """Fixtures only: invented inputs, a fake provider and a clock."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         d = Path(self.tmp.name)
@@ -161,7 +163,7 @@ class RunnerTest(unittest.TestCase):
     def spec(self, **kw):
         args = dict(profile=profiles.PROFILES["smoke"], manifest_path=self.manifest, root=self.inputs,
                     cmd="bash in/job.sh", hours=0.25, run_cap=0.5, results=self.results, yes=True,
-                    policy=self.policy)
+                    policy=self.policy, purpose="other")
         args.update(kw)
         return Spec(**args)
 
@@ -172,6 +174,8 @@ class RunnerTest(unittest.TestCase):
     def final(self):
         return [e for e in self.ledger.events() if e["event"] == "final"]
 
+
+class RunnerTest(RunnerCase):
     def test_autonomous_archive_detaches_only_after_startup_and_preserves_budget(self):
         remote = FakeRemote(dict(OUT))
         settings = {"account": "a" * 32, "bucket": "invented-archive", "max_bytes": 2 << 30}
