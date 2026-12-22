@@ -24,8 +24,16 @@ assert "--require-ids" in sys.argv
 files = [a for a in sys.argv[1:] if a.endswith(".jsonl")]
 rows = [json.loads(l) for f in files for l in open(f)]
 if any(r.get("writer_id") in locked for r in rows): print("RESULT: HIT"); sys.exit(1)
-if not rows or any("writer_id" not in r for r in rows): print("RESULT: NOT CHECKABLE"); sys.exit(3)
+if not rows or ("--handwriting" in sys.argv and any("writer_id" not in r for r in rows)): print("RESULT: NOT CHECKABLE"); sys.exit(3)
 print("RESULT: CLEAN")
+'''
+
+BANNED = "b" * 64
+START_CHECKER = f'''import pathlib, sys
+files = [q for a in sys.argv[1:] for p in [pathlib.Path(a)] for q in (p.rglob("*") if p.is_dir() else [p]) if q.is_file()]
+text = " ".join(sys.argv[1:]) + "".join(q.read_text(errors="replace") for q in files)
+if "{BANNED}" in text: print("BANNED"); sys.exit(1)
+print("OK 1 hashes checked")
 '''
 
 
@@ -47,7 +55,7 @@ def tar(*members):
 class GateTest(test_runner.RunnerCase):
     def setUp(self):
         super().setUp()
-        self.objects, self.checker, self.fetched = {}, CHECKER, 0
+        self.objects, self.checker, self.start_checker, self.fetched = {}, CHECKER, START_CHECKER, 0
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
         for target, name, new in ((train_gate, "fetch_registry", self.registry),
@@ -64,6 +72,9 @@ class GateTest(test_runner.RunnerCase):
         self.fetched += 1
         (destination / train_gate.CHECKER).write_text(self.checker)
         (destination / "locked.tsv").write_text(LOCKED + "\n")
+        (destination / "start").mkdir()
+        (destination / "start" / "check_start.py").write_text(self.start_checker)
+        (destination / "start" / "BANNED_WEIGHTS.tsv").write_text(BANNED + "\n")
         return "a" * 40
 
     def download(self, pin, url, path):
@@ -80,7 +91,7 @@ class GateTest(test_runner.RunnerCase):
 
     def launch(self, **kw):
         test_runner.manifest.dump(test_runner.manifest.build(self.inputs, self.policy), self.manifest)
-        args = dict(purpose="train", train_lists=("list.tar:list.jsonl",), archive_train_pins=self.pins,
+        args = dict(purpose="train", train_kind="handwriting", train_lists=("list.tar:list.jsonl",), archive_train_pins=self.pins,
                     archive_credentials=Path("invented"), profile=test_runner.profiles.PROFILES["cpu"], hours=1,
                     run_cap=5, max_pull_gb=1)
         args.update(kw)
@@ -90,7 +101,7 @@ class GateTest(test_runner.RunnerCase):
             try:
                 return run.run(self.spec(**args))
             finally:
-                self.executed = execute.call_count
+                self.executed, self.execution = execute.call_count, execute.call_args
 
     def refused(self, text, **kw):
         with self.assertRaisesRegex(Refused, text):
@@ -111,7 +122,7 @@ class GateTest(test_runner.RunnerCase):
         entry, = [e for e in self.ledger.events() if e["event"] == "reserve"]
         self.assertEqual(entry["purpose"], "train")
         self.assertEqual(entry["train_check"], {
-            "registry_commit": "a" * 40, "result": "CLEAN", "nc": False,
+            "registry_commit": "a" * 40, "result": "CLEAN", "nc": False, "kind": "handwriting",
             "lists": [{"list": "list.tar:list.jsonl", "sha256": hashlib.sha256(body).hexdigest()}]})
 
     def test_a_row_without_a_writer_id_stops_the_run(self):
@@ -150,13 +161,42 @@ class GateTest(test_runner.RunnerCase):
 
     def test_a_run_must_say_what_it_is_and_other_may_not_hide_training(self):
         self.pin(tar(("list.jsonl", jsonl(LOCKED))))
-        self.refused("--purpose train or --purpose other", purpose=None, train_lists=())
+        self.refused("--purpose train or --purpose other", purpose=None, train_lists=(), train_kind=None)
         self.refused("belong to --purpose train", purpose="other")
         (self.inputs / "fit.py").write_text("loss.backward()\n")
-        self.refused("training code", purpose="other", train_lists=())
+        self.refused("training code", purpose="other", train_lists=(), train_kind=None)
         (self.inputs / "fit.py").write_text("print('invented reading run')\n")
-        self.launch(purpose="other", train_lists=())
+        self.launch(purpose="other", train_lists=(), train_kind=None)
         self.assertEqual((self.executed, self.fetched), (1, 0))
+
+    def test_training_code_is_recognised_with_options_and_line_breaks(self):
+        for code in ("ketos -d cuda:0 --workers 8 segtrain -o out", "ketos -d cuda:0 \\\n  train -o out", "lstmtraining --x",
+                     "optimizer.step()", "python3 in/train_lines.py", "finetune_reader.run()"):
+            with self.subTest(code), self.assertRaisesRegex(Refused, "training code"):
+                train_gate.refuse_hidden_training(code, ())
+        for code in ("ketos -d cuda:0 segtest -m m", "bash in/render.sh", "ketos test -m m\necho train done"):
+            train_gate.refuse_hidden_training(code, ())
+
+    def test_the_kind_of_list_must_be_said_and_only_handwriting_needs_writers(self):
+        self.pin(tar(("list.jsonl", jsonl(None))))
+        self.refused("--train-kind", train_kind=None)
+        self.refused("did not pass", train_kind="handwriting")
+        self.launch(train_kind="other")
+        self.assertEqual(self.executed, 1)
+
+    def test_banned_starting_weights_stop_the_run_and_the_pod_gets_the_checker(self):
+        self.pin(tar(("list.jsonl", jsonl("invented-writer-1"))))
+        self.launch()
+        self.assertEqual(self.execution.kwargs["archive_return"][-1],
+                         {"check_start.py": START_CHECKER, "BANNED_WEIGHTS.tsv": BANNED + "\n"})
+        self.ledger.path.unlink()
+        (self.inputs / "config.txt").write_text(f"parent {BANNED}\n")
+        self.refused("starting-weights checker did not pass")
+        (self.inputs / "config.txt").unlink()
+        for checker in ("", "raise SystemExit(2)", "print('OK 1'); raise SystemExit(1)"):
+            with self.subTest(checker):
+                self.start_checker = checker
+                self.refused("starting-weights checker did not pass")
 
     def test_no_flag_or_variable_skips_the_check(self):
         for command in ("run", "hf-train", "train-local"):
@@ -172,7 +212,7 @@ class GateTest(test_runner.RunnerCase):
         command = command or [sys.executable, "-c", f"open({str(mark)!r}, 'w')", str(path)]
         with mock.patch.object(cli, "state_dir", lambda: Path(self.tmp.name)), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            code = cli.main(["train-local", "--train-list", str(path), "--", *command])
+            code = cli.main(["train-local", "--train-kind", "handwriting", "--train-list", str(path), "--", *command])
         return code, mark.exists()
 
     def test_local_training_uses_the_same_gate(self):
@@ -201,16 +241,23 @@ class RegistryTest(unittest.TestCase):
                 return train_gate.fetch_registry(out), sorted(p.name for p in out.iterdir())
 
     def test_the_registry_is_fetched_at_its_main_commit_or_the_run_is_refused(self):
-        good = 'repository = "example/registry"\npath = "tables/v1"\n'
+        good = 'repository = "example/registry"\npath = "tables/v1"\nstart_path = "weights/v1"\n'
         base = "repos/example/registry"
         listing = [{"name": "check_train.py", "type": "file", "size": 4}, {"name": "README.md", "type": "file", "size": 9}]
         replies = {f"{base}/commits/main": json.dumps({"sha": "b" * 40}).encode(),
                    f"{base}/contents/tables/v1": json.dumps(listing).encode(),
-                   f"{base}/contents/tables/v1/check_train.py": b"pass"}
-        self.assertEqual(self.fetch(good, replies), ("b" * 40, ["check_train.py"]))
+                   f"{base}/contents/tables/v1/check_train.py": b"pass",
+                   f"{base}/contents/weights/v1": json.dumps([
+                       {"name": "check_start.py", "type": "file", "size": 4},
+                       {"name": "BANNED_WEIGHTS.tsv", "type": "file", "size": 3}]).encode(),
+                   f"{base}/contents/weights/v1/check_start.py": b"pass",
+                   f"{base}/contents/weights/v1/BANNED_WEIGHTS.tsv": b"sha"}
+        self.assertEqual(self.fetch(good, replies), ("b" * 40, ["check_train.py", "start"]))
         for config, change in ((None, {}), ("repository = 1", {}), (good, {f"{base}/commits/main": OSError()}),
                                (good, {f"{base}/contents/tables/v1/check_train.py": b"cut"}),
-                               (good, {f"{base}/contents/tables/v1": b"[]"})):
+                               (good, {f"{base}/contents/tables/v1": b"[]"}),
+                               (good, {f"{base}/contents/weights/v1": b"[]"}),
+                               (good.replace("start_path", "other"), {})):
             with self.subTest(config=config, change=change), self.assertRaises(Refused):
                 self.fetch(config, {**replies, **change})
 

@@ -51,7 +51,7 @@ class HfTrainTest(unittest.TestCase):
         self.api.create_pod.return_value = {"id": "pod-example", "cost": 0.1}
         self.api.pod_startup_state.return_value = "running"
         # The gate itself is tested in test_train_gate.py; here only that a refusal stops the launch.
-        gate = patch.object(hf_train.train_gate, "check", return_value={"result": "CLEAN"})
+        gate = patch.object(hf_train.train_gate, "check", return_value=({"result": "CLEAN"}, {}))
         self.gate = gate.start()
         self.addCleanup(gate.stop)
 
@@ -674,7 +674,7 @@ class HfTrainTest(unittest.TestCase):
         with patch.object(cli, "_connect", return_value=(self.api, self.ledger)), \
                 patch.object(Policy, "load", return_value=Policy()), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
-            rc = cli.main(["hf-train", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
+            rc = cli.main(["hf-train", "--train-kind", "other", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
                            "--approved-sha256", self.args.approved_sha256, "--hf-secret", self.args.hf_secret,
                            "--hours", "1", "--run-cap", "1", "--no-wait-for-capacity"])
         self.assertEqual(rc, 2)
@@ -710,7 +710,7 @@ class HfTrainTest(unittest.TestCase):
         with patch.object(cli, "_connect", return_value=(self.api, self.ledger)), \
                 patch.object(hf_train, "Runner", return_value=runner), patch.object(Policy, "load", return_value=Policy()), \
                 contextlib.redirect_stdout(io.StringIO()):
-            rc = cli.main(["hf-train", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
+            rc = cli.main(["hf-train", "--train-kind", "other", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
                            "--approved-sha256", self.args.approved_sha256, "--hf-secret", self.args.hf_secret,
                            "--hours", "1", "--run-cap", "1"])
         self.assertEqual(rc, 0)

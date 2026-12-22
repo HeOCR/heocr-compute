@@ -93,7 +93,8 @@ def _spec(a, p: profiles.Profile, manifest_path, root, cmd, run_cap) -> Spec:
                 write_prefix=getattr(a, "r2_write_prefix", None),
                 write_credentials=getattr(a, "r2_write_credentials", None),
                 max_shards=getattr(a, "r2_max_shards", 64), purpose=getattr(a, "purpose", None),
-                train_lists=tuple(getattr(a, "train_list", None) or ()), train_nc=getattr(a, "train_nc", False))
+                train_lists=tuple(getattr(a, "train_list", None) or ()), train_nc=getattr(a, "train_nc", False),
+                train_kind=getattr(a, "train_kind", None))
 
 
 def _report(res) -> int:
@@ -139,7 +140,7 @@ def cmd_collect_hf(a):
 def cmd_train_local(a):
     from .train_gate import train_local
 
-    return train_local(a.train_list, a.cmd, nc=a.train_nc, state=state_dir())
+    return train_local(a.train_list, a.cmd, nc=a.train_nc, kind=a.train_kind, state=state_dir())
 
 
 def cmd_smoke(a):
@@ -249,6 +250,8 @@ def main(argv=None) -> int:
         p.add_argument("--train-list", action="append", metavar=where, **kw,
                        help="the list the job trains on (repeatable); the run is refused unless the TRAIN registry's "
                             "checker calls it CLEAN")
+        p.add_argument("--train-kind", choices=["handwriting", "other"], **kw,
+                       help="handwriting also for router and segmenter lists: every real row must then name its writer")
         p.add_argument("--train-nc", action="store_true", help="the model will carry a non-commercial licence")
 
     r = sub.add_parser("run", help="one run on a pod")
