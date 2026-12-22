@@ -50,6 +50,19 @@ class HfTrainTest(unittest.TestCase):
         self.api.list_pods.return_value = []
         self.api.create_pod.return_value = {"id": "pod-example", "cost": 0.1}
         self.api.pod_startup_state.return_value = "running"
+        # The gate itself is tested in test_train_gate.py; here only that a refusal stops the launch.
+        gate = patch.object(hf_train.train_gate, "check", return_value={"result": "CLEAN"})
+        self.gate = gate.start()
+        self.addCleanup(gate.stop)
+
+    def test_a_refused_training_list_creates_no_pod_and_reserves_nothing(self):
+        self.gate.side_effect = Refused("invented locked writer")
+        self.args.train_list = ["list.jsonl"]
+        with patch.object(Policy, "load", return_value=Policy()), self.assertRaisesRegex(Refused, "locked writer"):
+            hf_train.launch(self.args, profiles.PROFILES["smoke"], self.api, self.ledger)
+        self.assertEqual(self.gate.call_args.kwargs["lists"], ["list.jsonl"])
+        self.api.create_pod.assert_not_called()
+        self.assertEqual(list(self.ledger.events()), [])
 
     def write_job(self):
         raw = json.dumps(self.job).encode()
@@ -661,7 +674,7 @@ class HfTrainTest(unittest.TestCase):
         with patch.object(cli, "_connect", return_value=(self.api, self.ledger)), \
                 patch.object(Policy, "load", return_value=Policy()), contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()) as stderr:
-            rc = cli.main(["hf-train", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
+            rc = cli.main(["hf-train", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
                            "--approved-sha256", self.args.approved_sha256, "--hf-secret", self.args.hf_secret,
                            "--hours", "1", "--run-cap", "1", "--no-wait-for-capacity"])
         self.assertEqual(rc, 2)
@@ -697,7 +710,7 @@ class HfTrainTest(unittest.TestCase):
         with patch.object(cli, "_connect", return_value=(self.api, self.ledger)), \
                 patch.object(hf_train, "Runner", return_value=runner), patch.object(Policy, "load", return_value=Policy()), \
                 contextlib.redirect_stdout(io.StringIO()):
-            rc = cli.main(["hf-train", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
+            rc = cli.main(["hf-train", "--train-list", "list.jsonl", "--profile", "smoke", "--job", str(self.jobfile), "--yes",
                            "--approved-sha256", self.args.approved_sha256, "--hf-secret", self.args.hf_secret,
                            "--hours", "1", "--run-cap", "1"])
         self.assertEqual(rc, 0)

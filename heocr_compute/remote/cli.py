@@ -4,10 +4,11 @@
     heocr-remote quote --profile cpu [--hours 12]
     heocr-remote manifest ROOT [--include GLOB ...] [--exclude GLOB ...] -o inputs.json
     heocr-remote run --profile cpu --manifest inputs.json --cmd 'bash in/job.sh' [--dry-run]
+    heocr-remote train-local --train-list FILE -- COMMAND ...
     heocr-remote smoke [--dry-run]
     heocr-remote policy [PATH ...]
     heocr-remote spend [--month YYYY-MM]
-    heocr-remote sweep [--all] [--dry-run]
+    heocr-remote sweep [--all] [--dry-run] [--force-run-id RUN_ID ...]
 """
 from __future__ import annotations
 
@@ -88,7 +89,11 @@ def _spec(a, p: profiles.Profile, manifest_path, root, cmd, run_cap) -> Spec:
                 dry_run=a.dry_run, yes=a.yes,
                 capacity_wait_hours=getattr(a, "capacity_wait_hours", DEFAULT_CAPACITY_WAIT_HOURS),
                 archive_credentials=getattr(a, "r2_archive_credentials", None),
-                archive_train_pins=getattr(a, "r2_train_pins", None))
+                archive_train_pins=getattr(a, "r2_train_pins", None),
+                write_prefix=getattr(a, "r2_write_prefix", None),
+                write_credentials=getattr(a, "r2_write_credentials", None),
+                max_shards=getattr(a, "r2_max_shards", 64), purpose=getattr(a, "purpose", None),
+                train_lists=tuple(getattr(a, "train_list", None) or ()), train_nc=getattr(a, "train_nc", False))
 
 
 def _report(res) -> int:
@@ -109,7 +114,8 @@ def cmd_collect_archive(a):
     from .r2_archive import collect
 
     api, ledger = _connect()
-    return collect(api, ledger, a.run_id, a.r2_archive_credentials, Path(a.results).expanduser())
+    return collect(api, ledger, a.run_id, a.r2_archive_credentials, Path(a.results).expanduser(),
+                   write_credentials=a.r2_write_credentials)
 
 
 def cmd_render(a):
@@ -130,6 +136,12 @@ def cmd_collect_hf(a):
     return collect(a, *_connect())
 
 
+def cmd_train_local(a):
+    from .train_gate import train_local
+
+    return train_local(a.train_list, a.cmd, nc=a.train_nc, state=state_dir())
+
+
 def cmd_smoke(a):
     work = Path(tempfile.mkdtemp(prefix="smoke-", dir=state_dir()))
     (work / "input.txt").write_text(SMOKE_INPUT, encoding="utf-8")
@@ -142,6 +154,7 @@ def cmd_smoke(a):
                  min(a.run_cap, SMOKE_CAP_USD))
     spec.policy = policy
     spec.prove_deadman = True
+    spec.purpose = "other"
     try:
         return _report(Runner(*_connect()).run(spec))
     finally:
@@ -187,7 +200,7 @@ def cmd_spend(a):
 
 def cmd_sweep(a):
     api, led = _connect()
-    killed = sweep(api, led, everything=a.all, dry_run=a.dry_run)
+    killed = sweep(api, led, everything=a.all, dry_run=a.dry_run, force_run_ids=frozenset(a.force_run_id or ()))
     print(f"sweep: {len(killed)} pods terminated")
     settle_dead_reservations(api, led, dry_run=a.dry_run)
 
@@ -232,7 +245,16 @@ def main(argv=None) -> int:
         p.add_argument("--results", help="where results go (default ~/heocr-remote/results/RUN_ID)")
         p.add_argument("--max-pull-gb", type=float, default=2.0)
 
+    def train_flags(p, where, **kw):
+        p.add_argument("--train-list", action="append", metavar=where, **kw,
+                       help="the list the job trains on (repeatable); the run is refused unless the TRAIN registry's "
+                            "checker calls it CLEAN")
+        p.add_argument("--train-nc", action="store_true", help="the model will carry a non-commercial licence")
+
     r = sub.add_parser("run", help="one run on a pod")
+    r.add_argument("--purpose", choices=["train", "other"], required=True,
+                   help="train: --train-list is required and checked before any pod exists")
+    train_flags(r, "TARGET.tar:MEMBER")
     r.add_argument("--profile", choices=["cpu", "gpu"], required=True)
     r.add_argument("--community", action="store_true", help="GPU only: the community cloud")
     r.add_argument("--cpu-flavor", help="CPU only: another flavour (cpu3c, cpu3g, cpu5c, ...), e.g. when the default has no capacity")
@@ -247,6 +269,14 @@ def main(argv=None) -> int:
                    help="launch an autonomous private R2 return of out/output.tar using a mode-600 credential file")
     r.add_argument("--r2-train-pins", type=Path,
                    help="exact approved R2 TRAIN archive pins for autonomous archive runs")
+    r.add_argument("--r2-write-prefix", metavar="BUCKET/PREFIX/",
+                   help="opt-in, archive runs only: upload each tar the job moves into out/shards/ straight to "
+                        "BUCKET/PREFIX/<run_id>/ with a SHA-256 manifest (create-only presigned URLs, no pod credential)")
+    r.add_argument("--r2-write-credentials", type=Path,
+                   help="mode-600 bucket-scoped credential for --r2-write-prefix (heocr-train-private: the local "
+                        "Cloudflare token by default)")
+    r.add_argument("--r2-max-shards", type=int, default=64,
+                   help="shard URLs to sign, at most 1024; each shard up to 4 GiB (default 64)")
     run_flags(r)
     r.set_defaults(fn=cmd_run)
 
@@ -290,7 +320,13 @@ def main(argv=None) -> int:
     train.add_argument("--month-cap", type=float, help="optional additional monthly cap in $")
     train.add_argument("--dry-run", action="store_true")
     train.add_argument("--yes", action="store_true")
+    train_flags(train, "TARGET[:MEMBER]", required=True)
     capacity_wait(train)
+
+    local = sub.add_parser("train-local", help="check the list, then run a training command on this machine")
+    train_flags(local, "FILE", required=True)
+    local.add_argument("cmd", nargs=argparse.REMAINDER, metavar="-- COMMAND")
+    local.set_defaults(fn=cmd_train_local)
 
     collect = sub.add_parser("collect-hf", help="verify and collect an autonomous run after pod teardown")
     collect.set_defaults(fn=cmd_collect_hf)
@@ -301,6 +337,8 @@ def main(argv=None) -> int:
     archive.set_defaults(fn=cmd_collect_archive)
     archive.add_argument("run_id")
     archive.add_argument("--r2-archive-credentials", type=Path, required=True)
+    archive.add_argument("--r2-write-credentials", type=Path,
+                         help="the run's --r2-write-credentials, to read its shard manifest back")
     archive.add_argument("--results", default="~/heocr-remote/results")
 
     s = sub.add_parser("smoke", help=f"the smallest end-to-end run (capped at ${SMOKE_CAP_USD:.2f})")
@@ -318,6 +356,8 @@ def main(argv=None) -> int:
     sw = sub.add_parser("sweep", help="clean up heocr pods recorded in the caller's ledger")
     sw.add_argument("--all", action="store_true", help="include live runs recorded in the caller's ledger")
     sw.add_argument("--dry-run", action="store_true")
+    sw.add_argument("--force-run-id", action="append", metavar="RUN_ID",
+                    help="also sweep this run's pod if it is still starting or returns through R2 (repeatable)")
     sw.set_defaults(fn=cmd_sweep)
 
     a = ap.parse_args(argv)

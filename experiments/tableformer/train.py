@@ -43,6 +43,12 @@ def load_manifest(args):
         capture = capture_contract(manifest)
         if capture.get("mode") in ("direct_phone", "proposal_crops") and clean.get("remote_transfer") is not True:
             raise ValueError("phone P3 requires exact TRAIN and remote-transfer approval")
+    dense = getattr(args, "recipe", "head") == "dense"
+    if dense:
+        from dense import sample
+
+        if clean.get("remote_transfer") is not True:
+            raise ValueError("dense recipe requires explicit TRAIN transfer approval")
     examples = manifest["examples"]
     if not examples or len({x["id"] for x in examples}) != len(examples):
         raise ValueError("TRAIN manifest must have unique fragment IDs")
@@ -67,6 +73,8 @@ def load_manifest(args):
                 checked_crop(item, capture, image.size)
                 tags, boxes = bbox_targets(table, image.size)
             checked.append((raw_image, tags, boxes))
+        elif dense:
+            checked.append(sample(raw_image, item, table, 20000 + len(checked)))
         else:
             checked.append((raw_image, otsl(table)))
     return checked
@@ -164,6 +172,7 @@ def run(args):
     config["model"]["save_dir"] = str(weight_file.parent)
     vocab = config["dataset_wordmap"]["word_map_tag"]
     p3 = args.recipe == "p3"
+    dense = args.recipe == "dense"
     if p3:
         from p3 import checkpoint_diff, trainable_groups
 
@@ -171,8 +180,17 @@ def run(args):
         examples = invented(p3)
     else:
         examples = load_manifest(args)
-    for _, tags, *_ in examples:
-        if not all(tag in vocab for tag in tags) or len(tags) + 1 > config["predict"]["max_steps"]:
+    if dense:
+        from dense import sheet
+        from p3 import trainable_diff
+
+        if args.smoke:
+            examples = [sheet(0)]
+        else:
+            examples.extend(sheet(i) for i in range(args.dense_count))
+    for _, tags, *extra in examples:
+        terminal = extra[0] if dense else True
+        if not all(tag in vocab for tag in tags) or len(tags) + int(terminal) > config["predict"]["max_steps"]:
             raise ValueError("target does not fit the pinned model")
     randomizer = random.Random(args.seed)
     torch.manual_seed(args.seed)
@@ -186,11 +204,16 @@ def run(args):
     transformer = model._tag_transformer
     head = transformer._fc
     groups = trainable_groups(model) if p3 else {"token_head": ("_tag_transformer._fc", head)}
+    if dense:
+        layers = transformer._decoder.layers
+        groups["last_decoder"] = (f"_tag_transformer._decoder.layers.{len(layers) - 1}", layers[-1])
     teacher = (deepcopy(transformer), deepcopy(model._bbox_decoder)) if p3 else None
     parameters = [parameter for _, module in groups.values()
                   for parameter in module.requires_grad_(True).parameters()]
     before = {} if p3 else {key: p.detach().clone() for key, p in head.named_parameters()}
-    opt = torch.optim.AdamW(parameters, lr=args.lr, foreach=False, fused=False,
+    optim_groups = ([{"params": head.parameters()}, {"params": layers[-1].parameters(), "lr": args.lr / 5}]
+                    if dense else parameters)
+    opt = torch.optim.AdamW(optim_groups, lr=args.lr, foreach=False, fused=False,
                             weight_decay=0.0 if p3 else 0.01)
     schedule = None
     validation_order = []
@@ -210,17 +233,19 @@ def run(args):
         with Image.open(BytesIO(raw)) as img:
             # Match Docling's RGB crop array passed to TFPredictor.
             rgb = np.asarray(img.convert("RGB"))
-        tokens = ["<start>", *tokens, "<end>"]
+        terminal = geometry[0] if dense else True
+        tokens = ["<start>", *tokens] + (["<end>"] if terminal else [])
         ids = torch.tensor([vocab[tag] for tag in tokens], device=args.device).view(-1, 1)
         with torch.no_grad():
             enc = model._encoder(predictor._prepare_image(rgb))
             memory = memory_for(model, enc)
-            if not p3:
+            if not (dense or p3):
                 hidden = teacher_hidden(transformer, memory, ids[:-1])
             if verify:
-                check_teacher(transformer, memory, ids[:-1],
-                              teacher_hidden(transformer, memory, ids[:-1]) if p3 else hidden)
-        if p3:
+                probe = ids[:-1][:12] if dense else ids[:-1]
+                check_teacher(transformer, memory, probe,
+                              teacher_hidden(transformer, memory, probe) if dense or p3 else hidden)
+        if p3 or dense:
             hidden = teacher_hidden(transformer, memory, ids[:-1])
         logits = head(hidden).squeeze(1)
         loss = torch.nn.functional.cross_entropy(logits, ids[1:, 0])
@@ -239,10 +264,10 @@ def run(args):
         randomizer.shuffle(order)
         total = box_total = class_total = 0.0
         for idx in order:
-            loss, box, cls = loss_for(examples[idx], verify=args.smoke and steps == 0)
+            loss, box, cls = loss_for(examples[idx], verify=(args.smoke or dense) and steps == 0)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            if p3:
+            if dense or p3:
                 torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
             opt.step()
             steps += 1
@@ -272,6 +297,8 @@ def run(args):
     pending = candidate.with_suffix(".tmp")
     save_file({k: value.detach().cpu().contiguous() for k, value in sorted(state.items())}, pending)
     difference = checkpoint_diff(weight_file, pending, groups) if p3 else None
+    if dense:
+        difference = trainable_diff(weight_file, pending, groups)
     pending.replace(candidate)
     record = {"schema": "heocr.tableformer_train_receipt.v1", "smoke": args.smoke, "upstream_commit": UPSTREAM,
               "base_revision": BASE_REVISION, "base_sha256": BASE_SHA, "config_sha256": CONFIG_SHA,
@@ -282,6 +309,13 @@ def run(args):
               "device": args.device, "cuda": torch.version.cuda, "seed": args.seed, "learning_rate": args.lr,
               "examples": len(examples), "steps": steps, "epoch_mean_loss": losses,
               "updated": [f"_tag_transformer._fc.{key}" for key in changed]}
+    if dense:
+        record.update(recipe="dense", weight_diff=difference, decoder_lr=args.lr / 5,
+                      invented_sheets=1 if args.smoke else args.dense_count,
+                      partial_targets=sum(not terminal for _, _, terminal in examples))
+        record["updated"] = [k for k, v in difference["trainable_tensors"].items() if v["changed_elements"]]
+        for name in ("dense.py", "p3.py"):
+            record["harness_files"][name] = digest(Path(__file__).with_name(name))
     if p3:
         record.update(recipe="p3", box_losses=p3_losses, weight_diff=difference)
         record["updated"] = [key for key, row in difference["trainable_tensors"].items()
@@ -308,17 +342,22 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="train on one invented table embedded in this script")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--seed", type=int, default=32)
-    parser.add_argument("--recipe", choices=("head", "p3"), default="head")
+    parser.add_argument("--recipe", choices=("head", "p3", "dense"), default="head")
+    parser.add_argument("--dense-count", type=int, help="invented sheets for the dense recipe (default 800)")
     parser.add_argument("--epochs", type=int)
     parser.add_argument("--lr", type=float)
     args = parser.parse_args()
     pins = (args.root, args.manifest, args.clean, args.manifest_sha256, args.clean_sha256)
     if (args.smoke and any(pins)) or (not args.smoke and not all(pins)):
         parser.error("pass either --smoke or a manifest and CLEAN receipt with both digests")
+    if args.dense_count is not None and (args.recipe != "dense" or args.smoke or not 0 <= args.dense_count <= 2000):
+        parser.error("--dense-count needs a dense TRAIN run and a count between 0 and 2000")
+    if args.dense_count is None:
+        args.dense_count = 800
     if args.epochs is None:
         args.epochs = (2 if args.smoke else 3) if args.recipe == "p3" else 1
     if args.lr is None:
-        args.lr = 1e-5 if args.recipe == "p3" else 2e-5
+        args.lr = 1e-5 if args.recipe in ("p3", "dense") else 2e-5
     if args.recipe == "p3" and not (2 <= args.epochs <= 3 and 0 < args.lr <= 2e-5):
         parser.error("P3 expects two or three epochs and at most 2e-5 LR")
     if args.epochs < 1 or not math.isfinite(args.lr) or args.lr <= 0:

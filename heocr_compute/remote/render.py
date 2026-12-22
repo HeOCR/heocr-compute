@@ -194,7 +194,7 @@ def launch(a, connect) -> dict:
         manifest.dump(manifest.build(root, policy), listing)
         spec = Spec(profile, listing, root, COMMAND, a.hours, run_cap=a.run_cap,
                     month_cap=a.month_cap, results=result_base, dry_run=a.dry_run, yes=a.yes,
-                    policy=policy, render_bundle=True,
+                    policy=policy, render_bundle=True, purpose="other",
                     capacity_wait_hours=getattr(a, "capacity_wait_hours", DEFAULT_CAPACITY_WAIT_HOURS))
         result = Runner(*connect()).run(spec)
     if result["status"] == "ok":

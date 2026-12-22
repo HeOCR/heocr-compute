@@ -112,3 +112,36 @@ before promoting a candidate. Keep authored DEV references, calibration
 sources and results out of training and the remote runtime.
 
 The [P3 recipe](P3.md) trains the structure and box decoders after phone rectification.
+
+## Dense printed scans
+
+Use `--recipe dense` to train the token classifier and the final decoder layer
+on dense numerical tables. The encoder and box head stay frozen. The default
+is one epoch of AdamW at 1e-5 for the classifier and 2e-6 for the last layer,
+with gradients clipped at 1.0. The receipt records the changed tensors,
+number of generated sheets and number of partial targets.
+
+Run an offline optimizer and export check with the pinned local assets.
+
+```sh
+python train.py --models models --recipe dense --smoke --output smoke-dense
+```
+
+For a training run, supply the usual SHA-bound TRAIN manifest and its CLEAN
+receipt with explicit `remote_transfer: true`. Each example also declares
+`dense_kind` in that manifest.
+
+* A `capture` supplies `quad_px` in printed top-left, top-right, bottom-right,
+  bottom-left order and a 3 × 3 `print_to_image` matrix. Both use the stored
+  raster before EXIF rotation. The inverse must recover an upright rectangle
+  in print points. A perspective warp produces an upright crop with a long
+  edge of at most 3,508 pixels before the standard encoder resize.
+* A `synthetic` print receives reproducible blur, contrast changes, grain,
+  residual skew and JPEG compression. Keep these examples in stable order.
+  The recipe adds 800 invented dense grids by default. Set `--dense-count`
+  between 0 and 2,000 to change that count.
+
+The full grid is validated first. For a target longer than the decoder
+budget, the loss covers a prefix of complete rows without an artificial
+end token. The inference limit stays unchanged. Validate on upright, real
+scans separately before considering any checkpoint for deployment.

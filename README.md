@@ -46,27 +46,30 @@ The job installs what it needs. For lstmtraining, it should check that its Tesse
 
 ```sh
 heocr-remote manifest ~/heocr-remote/open/synthetic/r10 -o r10.json   # every file with its sha256
-heocr-remote run --profile cpu --manifest r10.json --cmd 'bash in/train.sh' --hours 10
+heocr-remote run --purpose train --train-list list.tar:R10-TRAIN.jsonl --profile cpu --manifest r10.json \
+  --r2-train-pins r10-pins.json --r2-archive-credentials ~/.config/heocr/r2-heocr-runs.env \
+  --cmd 'bash in/train.sh' --hours 10
 ```
 
 On the pod, the inputs are in `/heocr/in`. The job runs in `/heocr`, under `timeout`. The runner writes `/heocr/out/pod.json` (run id, pod id, pod type, hourly price) first, so the results name their machine. The job writes what should come back to `/heocr/out`, and anything else, such as intermediate checkpoints and scratch files, to `/heocr/work`. Its output goes to `/heocr/out/job.log`.
 
 `run` goes through these steps, and stops at the first that fails:
 
-1. **Sweep.** Terminate orphaned heocr pods (below).
+1. **Sweep report.** List the heocr pods that `heocr-remote sweep` would end (below). A launch never ends a pod: sessions on one machine share the ledger, so such a pod may be another session's.
 2. **Inputs.** Hash every manifest file again; a file that changed since the manifest stops the run. Check every file against the open roots and the local denylist (below).
-3. **Money.** The ledger lock serializes admission and accounts for each newly booked run.
+3. **Training list.** `--purpose train` checks the job's list against the TRAIN registry (next section) before any pod or reservation exists.
+4. **Money.** The ledger lock serializes admission and accounts for each newly booked run.
    - read the live price and the account balance;
    - compute the worst case: price × (wall-time limit + 15 min of start-up), plus disk;
    - refuse when the worst case exceeds the per-run cap (`--run-cap`) or the available balance after all open reservations and a $20 reserve. Apply an additional monthly cap if the operator supplies `--month-cap`;
    - reserve the worst case in the ledger.
-4. **Pod.** Create it, then:
+5. **Pod.** Create it, then:
    - terminate it at once if it is billed more than 5% above the quote;
    - wait for SSH;
    - arm a dead-man's switch on the pod: after the wall-time limit plus 15 minutes, the pod removes itself with `runpodctl` and RunPod's pod-scoped key, even if this machine slept or lost its network. An SSH session does not inherit the container's environment, so the switch reads the pod id and key from the container's first process. If either is missing, or the image has no `runpodctl`, the run says which, and the sweeper is the only backstop.
-5. **Upload** the manifest's files as one tar stream over SSH. On the pod, `sha256sum -c` checks every hash.
-6. **Job.** Start it detached on the pod and poll for its exit code with short SSH calls, so a dropped connection doesn't end it. At the wall-time limit it ends as `timeout`.
-7. **Results.** Pull back what the job left in `out/`, which must be checkpoints, logs and scores only. By suffix:
+6. **Upload** the manifest's files as one tar stream over SSH. On the pod, `sha256sum -c` checks every hash.
+7. **Job.** Start it detached on the pod and poll for its exit code with short SSH calls, so a dropped connection doesn't end it. At the wall-time limit it ends as `timeout`.
+8. **Results.** Pull back what the job left in `out/`, which must be checkpoints, logs and scores only. By suffix:
    - checkpoints: `.checkpoint`, `_checkpoint`, `.traineddata`, `.pt`, `.safetensors` and similar;
    - logs and scores: `.log`, `.json`, `.tsv`, `.txt`, `.csv`, `.md`.
 
@@ -75,13 +78,48 @@ On the pod, the inputs are in `/heocr/in`. The job runs in `/heocr`, under `time
    - `--max-pull-gb` (2 GB by default) and this machine's free disk bound it.
 
    Every file's sha256 is compared with the pod's. A mismatch is fetched once more, then the run fails. The hashes are written to `SHA256SUMS` next to the results, in `~/heocr-remote/results/RUN_ID` by default.
-8. **Terminate** the pod, on success, error, wall-time limit or Ctrl-C (SIGINT, SIGTERM and SIGHUP are trapped), and confirm it is gone. Write the ledger's final record. If termination can't be confirmed, the run says so loudly, and its reservation stays open in the ledger.
+9. **Terminate** the pod, on success, error, wall-time limit or Ctrl-C (SIGINT, SIGTERM and SIGHUP are trapped), and confirm it is gone. Write the ledger's final record. If termination can't be confirmed, the run says so loudly, and its reservation stays open in the ledger.
 
 Without `--yes`, `run` asks before creating the pod. `--dry-run` does steps 1–3 against the live price and balance, lists orphans without terminating them, and shows the pod it would create. While a run is active on macOS, `caffeinate` keeps the machine from idle sleep.
 
 Before reserving a CPU pod, `run`, `render-lines`, and `hf-train` check the 64-vCPU account ceiling. Provisioning CPU pods and unresolved local reservations count toward it. GPU pods contribute zero to this ceiling. The ledger lock coordinates launches that share the same ledger. RunPod still decides whether it can accept the create, including when another machine launches at the same time. Dry runs quote without requiring free vCPUs. If admission reports an unconfirmed reservation, check the existing run and reconcile it before relying on those slots.
 
 CPU launches wait in the local queue by default while the account is full. The launcher records the wait in the ledger, logs each shortage, and rechecks about every five minutes. `heocr-remote spend` shows current waiters. Use `--max-wait HOURS` to override the default six hours or `--no-wait-for-capacity` for an immediate refusal. Keep the launcher running while queued. The ledger lock is free between checks. The launcher checks live budget and capacity before reserving, and the pod wall limit starts at launch. Account verification and budget errors stop the launch immediately.
+
+## A training run needs a CLEAN list
+
+`run` must say what it is: `--purpose train` or `--purpose other`. A training run, on a pod (`run`, `hf-train`) or on this machine (`train-local`), starts only if the TRAIN registry's checker calls its list CLEAN.
+
+- **The list is an R2 pin.** Put it in its own small tar in the TRAIN bucket, pin it with the other inputs, and name it: `--train-list TARGET.tar:MEMBER`. The launcher downloads it from R2, checks its size and SHA-256, and checks those bytes. The recipe must name the same file. Every JSONL, TSV, CSV or JSON row list uploaded beside the recipe goes through the same check.
+- **The registry is fetched fresh** from the main branch of the repository named in `~/.config/heocr/train_registry.toml` (`repository = "OWNER/NAME"`, `path = "FOLDER"`; never committed). It holds `check_train.py` and its tables.
+- **Anything but exit 0 and `RESULT: CLEAN` refuses the run**: a hit, a row it cannot check, a missing registry, no network, a timeout. After a wait for capacity the check runs again.
+- **There is no override.** An exception is an entry in the registry, made by its owners. `--train-nc` says the model will carry a non-commercial licence; it changes the licence rules only.
+- `--purpose other` is for renders and reading runs. It is refused if the command or an uploaded script has training code.
+- The ledger keeps the purpose, the registry commit and each list's SHA-256.
+
+What it does not see: lists inside the other pinned archives, and code inside archives. Keep both in the recipe or in the named list.
+
+```sh
+heocr-remote train-local --train-list LIST.jsonl -- python3 train.py --list LIST.jsonl
+```
+
+## Large returns: shards straight to R2
+
+An autonomous archive run (`--r2-archive-credentials`) returns one `out/output.tar` of at most 2 GiB. For bigger outputs, such as a render of many GB, add `--r2-write-prefix BUCKET/PREFIX/`. It is off by default.
+
+```sh
+heocr-remote run --purpose other --profile cpu --manifest render.json --hours 20 \
+  --r2-archive-credentials ~/.config/heocr/r2-heocr-runs.env \
+  --r2-write-prefix heocr-train-private/invented-render/ --r2-max-shards 64 \
+  --cmd 'bash in/render.sh'   # moves each finished tar into out/shards/
+```
+
+- **The job** writes each shard under a name starting with a dot, then renames it into `/heocr/out/shards/NAME.tar`: an uncompressed tar of at most 4 GiB with safe member names. A shard is taken only once it has been renamed in.
+- **The pod's supervisor** checks every 10 s and uploads each finished shard to `PREFIX/RUN_ID/shard-NNNNN.tar`, in name order. It confirms the upload by `HEAD` (length and MD5 ETag) and then deletes the local copy, so the pod's disk holds only shards not yet uploaded. When the job ends, it uploads the rest. It then writes `PREFIX/RUN_ID/shards.json`, which lists each shard's source name, key, size, SHA-256 and MD5. If the job wrote no `out/output.tar`, its small return holds `job.log` and `shards.json`. A job that fails, writes more shards than were signed, or leaves anything else in `out/shards/` fails the run, and nothing further is uploaded.
+- **The pod holds no credential.** This machine signs a create-only `PUT` and a `HEAD` for each of the run's keys (`--r2-max-shards`, at most 1024, 64 by default), valid only for the run. A key is never overwritten. The signing key stays here:
+  - for `heocr-train-private`, the local Cloudflare token that already signs training outputs;
+  - for any other bucket, a mode-600, bucket-scoped `--r2-write-credentials` file, in the same format as the archive credentials.
+- **`collect-archive RUN_ID`**, after the pod is gone, also reads `shards.json` back. It checks it against the reserved run, pod, bucket and prefix, confirms every shard by `HEAD`, and saves the manifest next to the archive. Pass `--r2-write-credentials` if the run used one.
 
 ## CPU line rendering
 
@@ -139,7 +177,12 @@ It lists any other `heocr-…` pods with a warning and leaves them running. Elig
 - past its run's deadline;
 - from a run whose runner process on this machine is gone.
 
-It writes any missing final record when it can settle the run. Every `run` sweeps first. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
+It leaves two kinds of pod running unless `--force-run-id RUN_ID` names their run, even with `--all`:
+
+- a pod whose run returns through R2 (`--r2-archive-credentials`): it ends itself;
+- a pod still starting: no startup receipt yet, before its run's startup deadline. A detached launcher exits after the launch, so "its runner is gone" does not mean the run is.
+
+It writes any missing final record when it can settle the run. Every `run` reports what a sweep would end, and ends nothing. `--all` includes live runs in the caller's ledger, and `--dry-run` only lists. To sweep regularly, add it to cron or launchd, for example every 30 minutes.
 
 ## Credentials and the account
 

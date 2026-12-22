@@ -33,7 +33,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
-from . import budget, manifest, profiles, render_job
+from . import budget, manifest, profiles, render_job, train_gate
 from .api import RunPodError
 from .ledger import Ledger, pid_alive as _pid_alive, utcnow
 from .policy import Policy, Refused
@@ -136,6 +136,12 @@ class Spec:
     capacity_wait_hours: float | None = DEFAULT_CAPACITY_WAIT_HOURS
     archive_credentials: Path | None = None  # optional run-scoped, autonomous R2 archive
     archive_train_pins: Path | None = None
+    write_prefix: str | None = None        # opt-in: shards straight to BUCKET/PREFIX/<run_id>/ (archive runs only)
+    write_credentials: Path | None = None
+    max_shards: int = 64
+    purpose: str | None = None             # "train" or "other"; a run that does not say is refused
+    train_lists: tuple = ()                # TARGET.tar:MEMBER of an R2 pin; checked by train_gate.py
+    train_nc: bool = False                 # the model's licence is non-commercial
 
 
 def new_run_id(now: dt.datetime) -> str:
@@ -297,9 +303,23 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
     return settled
 
 
+def protected(run: dict, now: dt.datetime) -> str | None:
+    """Why a pod must not be swept unless its run is named (``--force-run-id``): its run returns through R2 and ends
+    its own pod, or it is still starting (no startup receipt yet, before its startup deadline). Sessions share the
+    Mac's ledger, so another session's launcher may be gone while its pod is fine."""
+    res = run.get("reserve") or {}
+    if res.get("r2_archive"):
+        return "its run returns through R2 and ends its own pod"
+    startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
+    if "final" not in run and "startup" not in run and startup_deadline and now < startup_deadline:
+        return "it is still starting"
+    return None
+
+
 def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = False, now=utcnow,
-          pid_alive=_pid_alive, out=print, sleep=time.sleep) -> list[str]:
-    """Sweep only pods whose exact provider IDs are recorded in this ledger."""
+          pid_alive=_pid_alive, out=print, sleep=time.sleep, force_run_ids=frozenset()) -> list[str]:
+    """Sweep only pods whose exact provider IDs are recorded in this ledger. Pods of R2-archive runs and pods still
+    starting are left alone unless ``force_run_ids`` names their runs, even with ``everything``."""
     host = socket.gethostname()
     runs_by_pod_id = {}
     for run in ledger.runs().values():
@@ -318,6 +338,11 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             continue
         rid = r["run_id"]
         res = r.get("reserve") or {}
+        spared = protected(r, now())
+        if spared and rid not in force_run_ids:
+            out(f"sweep: {pod_id} ({name}) left running: {spared}. To sweep it anyway: "
+                f"heocr-remote sweep --force-run-id {rid}")
+            continue
         deadline = _parse_ts(res.get("deadman_utc"))
         startup_deadline = _parse_ts(res.get("startup_deadline_utc"))
         startup_timeout = False
@@ -537,13 +562,19 @@ class Runner:
 
     # -- the run -----------------------------------------------------------------------------------
     def run(self, spec: Spec) -> dict:
-        sweep(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, sleep=self.sleep, now=self.now)
+        # Report only: a launch never terminates pods. Sessions share this Mac's ledger, so a pod this sweep would end
+        # may be another session's, still starting or returning through R2. ``heocr-remote sweep`` ends pods.
+        self.out("sweep before launch: report only; `heocr-remote sweep` ends pods")
+        sweep(self.api, self.ledger, dry_run=True, out=self.out, sleep=self.sleep, now=self.now)
         settle_dead_reservations(self.api, self.ledger, dry_run=spec.dry_run, out=self.out, now=self.now)
         entries, size = self.check_inputs(spec)
         self.out(f"inputs: {len(entries)} files, {size / (1 << 20):.1f} MB, hashes, open roots and local denylist checked")
         archive = None
         if spec.archive_train_pins and not spec.archive_credentials:
             raise Refused("R2 TRAIN pins require autonomous R2 archive return")
+        if (spec.write_prefix or spec.write_credentials) and not spec.archive_credentials:
+            raise Refused("--r2-write-prefix needs the autonomous R2 archive return (--r2-archive-credentials)")
+        shards = None
         pins = []
         if spec.archive_credentials:
             from .r2_archive import ArchiveStore, train_inputs, train_input_urls
@@ -555,10 +586,17 @@ class Runner:
             if not math.isfinite(spec.hours) or not PULL_RESERVE < spec.hours * 3600 <= 23 * 3600:
                 raise Refused("archive runs must leave at least ten minutes for R2 verification and fit within 23 hours")
             archive = ArchiveStore(spec.archive_credentials, int(spec.max_pull_gb * (1 << 30)))
+            if spec.write_prefix:
+                from .r2_archive import ShardStore
+
+                shards = ShardStore(archive.scope["account"], spec.write_prefix, spec.max_shards, spec.write_credentials)
+                self.out(f"R2 shards: up to {spec.max_shards} create-only objects under "
+                         f"{shards.scope['bucket']}/{shards.scope['prefix']}<run_id>/ plus a SHA-256 manifest")
             if spec.archive_train_pins:
                 pins = train_inputs(spec.archive_train_pins, spec.policy or Policy.load(),
                                     max_bytes=int(spec.max_upload_gb * (1 << 30)) - size)
                 self.out(f"R2 inputs: {len(pins)} approved archive pins checked against the local denylist")
+        train_check = self.check_training(spec, entries, pins)
         run_id = new_run_id(self.now())
         name = pod_name(ARCHIVE_PROFILE_MARKER if archive else spec.profile.name, run_id)
         with self.launch_slot(spec, run_id) as (q, waited):
@@ -570,25 +608,57 @@ class Runner:
                 self.out(f"dry run: would run under timeout {self._job_seconds(spec):.0f}s: {spec.cmd}")
                 if archive:
                     self.out("dry run: would stage one autonomous R2 archive and a SHA-256 manifest")
+                if shards:
+                    self.out(f"dry run: would sign {spec.max_shards} shard PUTs under "
+                             f"{shards.scope['bucket']}/{shards.scope['prefix']}{run_id}/")
                 return {"run_id": run_id, "status": "dry_run", "quote": q.__dict__}
             if waited:
                 manifest.verify_local(entries, spec.root, spec.policy or Policy.load())
+                train_check = self.check_training(spec, entries, pins)   # the registry may have moved on
             archive_return = None
             if archive:
                 lifetime = math.ceil(spec.hours * 3600) + 900
                 now = self.now()
                 archive_return = (archive.scope, archive.urls(run_id, lifetime, now),
-                                  pins, train_input_urls(pins, lifetime=lifetime, now=now))
+                                  pins, train_input_urls(pins, lifetime=lifetime, now=now),
+                                  shards and {"scope": shards.scope, "urls": shards.urls(run_id, lifetime, now)})
             guard_seconds = 0 if spec.render_bundle or archive else DEADMAN_GRACE + budget.STARTUP_HOURS * 3600
             deadman = self.now() + dt.timedelta(hours=spec.hours, seconds=guard_seconds)
             transport = {"autonomous": True, "r2_archive": archive.scope,
                          "output": {"transport": "r2"}} if archive else {}
+            if shards:
+                transport["r2_shards"] = shards.scope
+            transport["purpose"] = spec.purpose
+            if train_check:
+                transport["train_check"] = train_check
             self.ledger.reserve(run_id, profile=spec.profile.name, pod_type=spec.profile.pod_type,
                                 vcpus=spec.profile.vcpus, usd_est=q.usd_est, hours_max=q.hours,
                                 host=socket.gethostname(), deadman_utc=deadman.isoformat(timespec="seconds"), **transport)
         if archive_return is None:
             return self._execute(spec, entries, run_id, name, q)
         return self._execute(spec, entries, run_id, name, q, archive_return=archive_return)
+
+    def check_training(self, spec: Spec, entries, pins) -> dict | None:
+        """Before any pod: a training run's lists must pass the TRAIN registry's checker (train_gate.py)."""
+        files = [Path(spec.root) / e.path for e in entries]
+        if spec.purpose == "other":
+            if spec.train_lists or spec.train_nc:
+                raise Refused("--train-list and --train-nc belong to --purpose train")
+            train_gate.refuse_hidden_training(spec.cmd, files)
+            return None
+        if spec.purpose != "train":
+            raise Refused("say what the run is: --purpose train or --purpose other")
+        if not spec.train_lists:
+            raise Refused("a training run must name its list in the R2 pins: --train-list TARGET.tar:MEMBER")
+        train_gate.require_mention(spec.train_lists, spec.cmd, files)
+
+        def sign(pin):
+            from .r2_archive import train_input_urls
+
+            return train_input_urls([pin], lifetime=900, now=self.now())[pin["target"]]
+
+        return train_gate.check(lists=spec.train_lists, pins=pins, sign=sign, nc=spec.train_nc, out=self.out,
+                                local=[f for f in files if train_gate.is_row_list(f)])
 
     def _job_seconds(self, spec: Spec) -> float:
         return max(60.0, spec.hours * 3600 - PULL_RESERVE)
@@ -794,7 +864,7 @@ class Runner:
             raise RunFailed(f"the job could not be started over SSH in {START_TRIES} tries")
 
     def _launch_archive(self, remote, spec, run_id, pod_id, deadline, transport):
-        scope, urls, pins, input_urls = transport
+        scope, urls, pins, input_urls, shards = transport
         seconds = int(deadline - self.clock() - PULL_RESERVE)
         if seconds < 1:
             raise DeadlineExceeded("no time left after reserving the R2 verification allowance")
@@ -810,6 +880,8 @@ class Runner:
                     "seconds": seconds, "cmd": spec.cmd}
         if pins:
             settings.update(inputs=pins, input_urls=input_urls)
+        if shards:
+            settings["shards"] = shards
         try:
             result = remote.run("umask 077; cat > /heocr/.archive-secret", input=json.dumps(settings),
                                 timeout=_remaining(self.clock, deadline, 60), check=False)

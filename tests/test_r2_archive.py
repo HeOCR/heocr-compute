@@ -206,6 +206,69 @@ class ArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "archive name"):
             r2_archive.train_inputs(path, Policy(), max_bytes=120)
 
+    def test_train_archive_pin_count_edge_is_800(self):
+        def pins(count):
+            return [{**TRAIN_PIN, "target": f"train-{n}.tar"} for n in range(count)]
+
+        path = self.root / "pins.json"
+        path.write_text(json.dumps(pins(800)))
+        self.assertEqual(len(r2_archive.train_inputs(path, Policy(), max_bytes=10**9)), 800)
+        # the whole file stays under the 512 KiB cap
+        self.assertLess(path.stat().st_size, 512 * 1024)
+        path.write_text(json.dumps(pins(801)))
+        with self.assertRaisesRegex(ValueError, "one to 800"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=10**9)
+        # the byte total still applies at 800
+        path.write_text(json.dumps(pins(800)))
+        with self.assertRaisesRegex(ValueError, "fit the input cap"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=800 * TRAIN_PIN["size"] - 1)
+        path.write_text(" " * (512 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "exceeds 512 KiB"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=10**9)
+
+    def test_800_pins_go_through_the_whole_archive_path(self):
+        """Dry run without R2 or a pod: pin file, signing, URL JSON, settings file (the SSH stdin payload), worker read."""
+        from urllib.parse import urlencode
+        from heocr_compute.remote import r2_input
+
+        pins = [{**TRAIN_PIN, "path": f"invented/shard-{n:04d}-{'x' * 40}.tar", "target": f"shard-{n:04d}.tar"}
+                for n in range(800)]
+        path = self.root / "pins.json"
+        path.write_text(json.dumps(pins))
+        self.assertEqual(r2_archive.train_inputs(path, Policy(), max_bytes=10**9), pins)
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def presign(operation, Params, ExpiresIn):
+            query = urlencode({
+                "X-Amz-Algorithm": "AWS4-HMAC-SHA256", "X-Amz-Credential": f"{'2' * 32}/{now:%Y%m%d}/auto/s3/aws4_request",
+                "X-Amz-Date": f"{now:%Y%m%dT%H%M%SZ}", "X-Amz-Expires": ExpiresIn, "X-Amz-SignedHeaders": "host",
+                "X-Amz-Signature": "3" * 64})
+            return f"https://{TRAIN_PIN['account']}.r2.cloudflarestorage.com/{Params['Bucket']}/{Params['Key']}?{query}"
+
+        fake = mock.Mock(bucket=r2_input.BUCKET)
+        fake.client.generate_presigned_url.side_effect = presign
+        with mock.patch("heocr_compute.remote.r2_output.LocalR2", return_value=fake):
+            input_urls = r2_archive.train_input_urls(pins, lifetime=3600, now=now)
+        self.assertEqual(len(input_urls), 800)
+        size = len(json.dumps(input_urls))
+        self.assertGreater(size, 64 * 1024)          # past the old cap
+        self.assertLess(size, r2_input.ARCHIVE_URLS_BYTES)
+        # the pod-env route keeps its 64 KiB cap
+        with self.assertRaisesRegex(ValueError, "supply exactly"):
+            r2_input.read_urls({"inputs": pins}, json.dumps(input_urls), now=now)
+        # the settings file the launcher sends over SSH stdin, as the worker reads it
+        settings = {"scope": SCOPE, "urls": {}, "run_id": RUN_ID, "pod_id": "pod", "seconds": 3000, "cmd": "true",
+                    "inputs": pins, "input_urls": input_urls}
+        raw = json.dumps(settings)
+        self.assertLess(len(raw), worker.SETTINGS_LIMIT)
+        again = json.loads(raw)
+        self.assertEqual(r2_input.read_urls({"inputs": again["inputs"]}, json.dumps(again["input_urls"]), now=now,
+                                            min_remaining=3000, max_bytes=r2_input.ARCHIVE_URLS_BYTES), input_urls)
+        # edge: one byte over the archive cap is refused
+        over = json.dumps(input_urls) + " " * (r2_input.ARCHIVE_URLS_BYTES - size + 1)
+        with self.assertRaisesRegex(ValueError, "supply exactly"):
+            r2_input.read_urls({"inputs": pins}, over, now=now, max_bytes=r2_input.ARCHIVE_URLS_BYTES)
+
     def test_archive_child_sees_verified_inputs_without_signed_urls(self):
         secret = self.root / ".archive-secret"
         source = urls()[worker.ARCHIVE]["GET"]
