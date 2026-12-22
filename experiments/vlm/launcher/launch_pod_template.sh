@@ -21,6 +21,9 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 VLM_MANIFEST=${VLM_MANIFEST:-}            # --manifest: the run's recipe JSON
 VLM_STAGING_ROOT=${VLM_STAGING_ROOT:-}    # --root: the staged input folder
 VLM_PINS=${VLM_PINS:-}                    # --r2-train-pins: pinned R2 inputs JSON (empty: not passed)
+VLM_PURPOSE=${VLM_PURPOSE:-}              # --purpose: train or other
+VLM_TRAIN_LIST=${VLM_TRAIN_LIST:-}        # --train-list: TARGET.tar:MEMBER in the pins (train only; checked before any pod)
+VLM_TRAIN_NC=${VLM_TRAIN_NC:-}            # 1: the model will carry a non-commercial licence (--train-nc)
 VLM_JOB=${VLM_JOB:-}                      # pod-side job script, relative to the staged root (e.g. in/job.sh)
 VLM_PLANS=${VLM_PLANS:-}                  # "GPU|cloud|USD per hour" entries, ';'-separated, cheapest first
 VLM_DISK_GB=${VLM_DISK_GB:-200}
@@ -48,7 +51,7 @@ VLM_ARCHIVE_CREDENTIALS=${VLM_ARCHIVE_CREDENTIALS:-}  # path handed to --r2-arch
 
 R=${1:?results dir}; hours=${2:?hours}; maxcap=${3:?maxcap}; mode=${4:-}
 case "$mode" in ""|--dry-run) ;; *) echo "unknown mode: $mode" >&2; exit 2 ;; esac
-for v in VLM_MANIFEST VLM_STAGING_ROOT VLM_JOB VLM_PLANS VLM_WORK_DIR VLM_REMOTE_PY VLM_ENV_FILE; do
+for v in VLM_MANIFEST VLM_STAGING_ROOT VLM_PURPOSE VLM_JOB VLM_PLANS VLM_WORK_DIR VLM_REMOTE_PY VLM_ENV_FILE; do
   if [[ -z ${!v} ]]; then echo "$v is not set" >&2; exit 2; fi
 done
 [[ -r $VLM_ENV_FILE ]] || { echo "VLM_ENV_FILE is not a readable file" >&2; exit 2; }
@@ -68,6 +71,9 @@ fi
 IFS=';' read -ra plans <<< "$VLM_PLANS"
 pins=(); [[ -n $VLM_PINS ]] && pins=(--r2-train-pins "$VLM_PINS")
 archive=(); [[ -n $VLM_ARCHIVE_CREDENTIALS ]] && archive=(--r2-archive-credentials "$VLM_ARCHIVE_CREDENTIALS")
+purpose=(--purpose "$VLM_PURPOSE")
+[[ -n $VLM_TRAIN_LIST ]] && purpose+=(--train-list "$VLM_TRAIN_LIST")
+[[ $VLM_TRAIN_NC == 1 ]] && purpose+=(--train-nc)
 dry=(); [[ -n $mode ]] && dry=("$mode")
 
 set -a; source "$VLM_ENV_FILE"; set +a
@@ -88,7 +94,7 @@ while :; do
     log="$R/${tag}launch-attempt-${gpu// /_}-$cloud.log"
     note "${tag}try $gpu $cloud (--hours $hours, cap $cap, limit $limit)"
     if VLM_SMOKE_GPU="$gpu" VLM_DISK_GB="$VLM_DISK_GB" ${keep_awake[@]+"${keep_awake[@]}"} "$VLM_PYTHON" -B -u "$VLM_REMOTE_PY" run \
-        --profile gpu ${flag[@]+"${flag[@]}"} --manifest "$VLM_MANIFEST" --root "$VLM_STAGING_ROOT" --cmd "$pod_cmd" \
+        --profile gpu "${purpose[@]}" ${flag[@]+"${flag[@]}"} --manifest "$VLM_MANIFEST" --root "$VLM_STAGING_ROOT" --cmd "$pod_cmd" \
         --hours "$hours" --run-cap "$cap" --max-upload-gb "$VLM_MAX_UPLOAD_GB" ${pins[@]+"${pins[@]}"} \
         ${archive[@]+"${archive[@]}"} --yes ${dry[@]+"${dry[@]}"} > "$log" 2>&1; then
       if [[ -n $mode ]]; then note "dry run passed on $gpu $cloud"; continue; fi

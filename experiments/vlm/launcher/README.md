@@ -3,7 +3,7 @@
 - `launch_pod_template.sh`: tries GPU plans cheapest first (retrying while RunPod reports no capacity), runs the ten-minute
   live-log check, then waits for the collector. `--dry-run` checks each plan with the launcher tool's own dry run. Every path
   (recipe, staged inputs, pins, job script, tools) and the plan list are `VLM_*` variables at the top; credentials are only
-  ever paths to files (`VLM_ENV_FILE`, `VLM_ARCHIVE_CREDENTIALS`), never values.
+  ever paths to files (`VLM_ENV_FILE`, `VLM_ARCHIVE_CREDENTIALS`), never values. `VLM_PURPOSE` is required; a training run also sets `VLM_TRAIN_LIST`.
 - `run_and_log_rc.sh LOG LABEL -- CMD...`: runs one command, appends `<UTC time> <LABEL> exit <rc>` to `LOG`, exits with `rc`.
 
 The launcher's own exit status is the collector's. A failing ten-minute check is logged but does not stop the collector.
