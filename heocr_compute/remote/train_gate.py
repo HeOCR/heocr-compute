@@ -1,13 +1,15 @@
-"""No training run starts on a list the TRAIN registry's checker does not call CLEAN.
+"""No training run starts on a list the TRAIN registry's checker does not call CLEAN, or from banned weights.
 
 The launcher (``run --purpose train``, ``hf-train``) and ``train-local`` all go through ``check``:
 
 1. The registry (checker and its tables) is fetched fresh from the main branch of the repository named in
-   ``~/.config/heocr/train_registry.toml`` (never committed; keys ``repository`` and ``path``).
+   ``~/.config/heocr/train_registry.toml`` (never committed; keys ``repository``, ``path`` for the lists and ``start_path`` for the banned weights).
 2. The training lists are the exact bytes the job gets: for a pod, the R2 pin is downloaded and its size and SHA-256
    checked. Lists that travel beside the recipe are checked too.
 3. The checker must exit 0 **and** end with ``RESULT: CLEAN``. A hit, a row it cannot check, a missing registry, a
    failed download, a timeout: each one refuses the run.
+4. The starting weights: the banned-weights checker reads the recipe, the lists and every pin's SHA-256 here. The pod
+   runs it again over all its verified inputs, inside archives too, before the recipe starts (r2_archive_worker.py).
 
 No flag or variable skips this. An exception is an entry in the registry itself, made by its owners.
 """
@@ -31,6 +33,9 @@ from .policy import Refused
 REGISTRY_FILE = "~/.config/heocr/train_registry.toml"
 CHECKER = "check_train.py"
 CLEAN = "RESULT: CLEAN"
+START_CHECKER = "check_start.py"
+START_FILES = (START_CHECKER, "BANNED_WEIGHTS.tsv")
+KINDS = ("handwriting", "other")
 MAX_LIST_OBJECT = 2 << 30        # keep the list in its own small archive, not inside a shard of images
 CHECK_TIMEOUT = 15 * 60
 ROW_SUFFIXES = (".jsonl", ".tsv", ".csv")
@@ -54,12 +59,16 @@ def _gh(path, *, raw=False) -> bytes:
 
 
 def fetch_registry(destination: Path) -> str:
-    """Download the registry at its current main commit into ``destination``; return the commit."""
+    """Download both registry folders at their current main commit; return the commit.
+
+    The list registry goes to ``destination``, the banned-weights one to ``destination/start``."""
     config = Path(REGISTRY_FILE).expanduser()
     try:
         settings = tomllib.loads(config.read_text(encoding="utf-8"))
-        repository, folder = settings["repository"], settings["path"]
-        if not (re.fullmatch(r"[\w.-]+/[\w.-]+", repository) and re.fullmatch(r"[\w./-]+", folder)):
+        repository = settings["repository"]
+        folders = {settings["path"]: destination, settings["start_path"]: destination / "start"}
+        if not (re.fullmatch(r"[\w.-]+/[\w.-]+", repository) and len(folders) == 2
+                and all(re.fullmatch(r"[\w./-]+", folder) for folder in folders)):
             raise ValueError
     except (OSError, ValueError, KeyError, TypeError):
         raise Refused(f"no usable TRAIN registry configured ({config}): no training run may start") from None
@@ -67,19 +76,21 @@ def fetch_registry(destination: Path) -> str:
         commit = json.loads(_gh(f"repos/{repository}/commits/main"))["sha"]
         if not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError
-        for entry in json.loads(_gh(f"repos/{repository}/contents/{folder}?ref={commit}")):
-            name = entry["name"]
-            if entry["type"] != "file" or name.endswith(".md"):
-                continue
-            if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", name):
-                raise ValueError
-            data = _gh(f"repos/{repository}/contents/{folder}/{name}?ref={commit}", raw=True)
-            if len(data) != entry["size"]:
-                raise ValueError
-            (destination / name).write_bytes(data)
+        for folder, target in folders.items():
+            target.mkdir(exist_ok=True)
+            for entry in json.loads(_gh(f"repos/{repository}/contents/{folder}?ref={commit}")):
+                name = entry["name"]
+                if entry["type"] != "file" or name.endswith(".md"):
+                    continue
+                if not re.fullmatch(r"[A-Za-z0-9][\w.-]*", name):
+                    raise ValueError
+                data = _gh(f"repos/{repository}/contents/{folder}/{name}?ref={commit}", raw=True)
+                if len(data) != entry["size"]:
+                    raise ValueError
+                (target / name).write_bytes(data)
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
         raise Refused("could not fetch the current TRAIN registry: no training run may start") from None
-    if not (destination / CHECKER).is_file():
+    if not all(p.is_file() for p in (destination / CHECKER, *(destination / "start" / n for n in START_FILES))):
         raise Refused("the TRAIN registry has no checker: no training run may start")
     return commit
 
@@ -155,11 +166,12 @@ def require_mention(names, command: str, files) -> None:
 
 
 # -- the check -----------------------------------------------------------------------------------------
-def run_checker(registry: Path, files, *, nc: bool, out=print) -> None:
+def run_checker(registry: Path, files, *, nc: bool, handwriting: bool, out=print) -> None:
     command = [sys.executable, "-I", str(registry / CHECKER), "--registry", str(registry), "--require-ids"]
     try:
-        result = subprocess.run([*command, *(["--nc"] if nc else []), *map(str, files)], capture_output=True,
-                                text=True, timeout=CHECK_TIMEOUT)
+        flags = (["--nc"] if nc else []) + (["--handwriting"] if handwriting else [])
+        result = subprocess.run([*command, *flags, *map(str, files)], capture_output=True, text=True,
+                                timeout=CHECK_TIMEOUT)
     except (OSError, ValueError, subprocess.SubprocessError):
         raise Refused("the TRAIN checker could not run: no training run may start") from None
     lines = result.stdout.strip().splitlines()                 # aggregate counts only, by the checker's contract
@@ -170,10 +182,28 @@ def run_checker(registry: Path, files, *, nc: bool, out=print) -> None:
                       "There is no override; an exception is an entry in the registry")
 
 
-def check(*, lists=(), pins=(), sign=None, local=(), nc=False, out=print) -> dict:
-    """Refuse, or return the record of a CLEAN check. ``lists`` are R2 names, ``local`` are files on this machine."""
+def run_start_checker(registry: Path, items, *, out=print) -> None:
+    try:
+        result = subprocess.run([sys.executable, "-I", str(registry / "start" / START_CHECKER), *map(str, items)],
+                                capture_output=True, text=True, timeout=CHECK_TIMEOUT)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise Refused("the starting-weights checker could not run: no training run may start") from None
+    lines = result.stdout.strip().splitlines()
+    for line in lines[-20:]:
+        out(f"  start weights: {line}")
+    if result.returncode != 0 or not lines or not lines[-1].startswith("OK "):
+        raise Refused(f"the starting-weights checker did not pass this run (exit {result.returncode}): "
+                      "no training run may start. There is no override")
+
+
+def check(*, lists=(), pins=(), sign=None, local=(), start=(), nc=False, kind=None, out=print) -> tuple[dict, dict]:
+    """Refuse, or return the record of a passed check and the starting-weights checker's files for the pod.
+
+    ``lists`` are R2 names, ``local`` are lists on this machine, ``start`` is what may name or hold starting weights."""
     if not lists and not local:
         raise Refused("a training run must name its list (--train-list)")
+    if kind not in KINDS:
+        raise Refused("say what the lists hold: --train-kind handwriting (also router and segmenter lists) or other")
     with tempfile.TemporaryDirectory(prefix="heocr-train-check-") as temp:
         registry = Path(temp) / "registry"
         registry.mkdir()
@@ -188,13 +218,15 @@ def check(*, lists=(), pins=(), sign=None, local=(), nc=False, out=print) -> dic
             record.append({"list": Path(path).name, "sha256": _sha(path)})
         commit = fetch_registry(registry)
         out(f"TRAIN check: {len(files)} lists against registry {commit[:12]}")
-        run_checker(registry, files, nc=nc, out=out)
+        run_checker(registry, files, nc=nc, handwriting=kind == "handwriting", out=out)
+        run_start_checker(registry, [*start, *files, *(p["sha256"] for p in pins)], out=out)
         if [_sha(f) for f in files] != [r["sha256"] for r in record]:
             raise Refused("a training list changed while it was being checked")
-    return {"registry_commit": commit, "result": "CLEAN", "nc": nc, "lists": record}
+        bundle = {name: (registry / "start" / name).read_text(encoding="utf-8") for name in START_FILES}
+    return {"registry_commit": commit, "result": "CLEAN", "nc": nc, "kind": kind, "lists": record}, bundle
 
 
-def train_local(lists, command, *, nc=False, state: Path, out=print) -> int:
+def train_local(lists, command, *, nc=False, kind=None, state: Path, out=print) -> int:
     """Check local lists, then run the training command on this machine."""
     command = command[1:] if command[:1] == ["--"] else command
     if not lists or not command:
@@ -206,7 +238,7 @@ def train_local(lists, command, *, nc=False, state: Path, out=print) -> int:
         if not path.is_file():
             raise Refused(f"training list {path}: not a file")
     require_mention([p.name for p in lists], " ".join(command), named)
-    record = check(local=[*lists, *extra], nc=nc, out=out)
+    record, _ = check(local=[*lists, *extra], start=named, nc=nc, kind=kind, out=out)
     with (state / "train-local.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps({"command": command, "train_check": record}) + "\n")
     sys.stdout.flush()

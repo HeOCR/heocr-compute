@@ -107,6 +107,7 @@ class LaunchTemplateTest(unittest.TestCase):
             "VLM_PINS": str(d / "pins.json"),
             "VLM_PURPOSE": "train",
             "VLM_TRAIN_LIST": "list.tar:invented.jsonl",
+            "VLM_TRAIN_KIND": "other",
             "VLM_JOB": "in/job.sh",
             "VLM_PLANS": "Invented GPU A|community|1.0;Invented GPU B|secure|1.2",
             "VLM_WORK_DIR": str(self.work),
