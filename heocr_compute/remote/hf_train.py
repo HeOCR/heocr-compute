@@ -195,7 +195,8 @@ def launch(a, profile, api, ledger):
     url_seconds = max(startup_minutes * 60, a.hours * 3600 if require_worker_receipt else 0)
     urls = r2_input.read_urls(job, os.environ.get(r2_input.ENV), now=runner.now(), min_remaining=url_seconds)
     gate = lambda: train_gate.check(lists=getattr(a, "train_list", None) or (), pins=job["inputs"], nc=getattr(a, "train_nc", False),
-                                    sign=lambda pin: urls[pin["target"]])
+                                    kind=getattr(a, "train_kind", None), start=[a.job],
+                                    sign=lambda pin: urls[pin["target"]])[0]
     train_check = gate()
     run_id = new_run_id(runner.now())
     name = pod_name(HF_PROFILE_MARKER, run_id)

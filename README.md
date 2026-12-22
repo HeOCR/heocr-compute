@@ -46,7 +46,7 @@ The job installs what it needs. For lstmtraining, it should check that its Tesse
 
 ```sh
 heocr-remote manifest ~/heocr-remote/open/synthetic/r10 -o r10.json   # every file with its sha256
-heocr-remote run --purpose train --train-list list.tar:R10-TRAIN.jsonl --profile cpu --manifest r10.json \
+heocr-remote run --purpose train --train-kind other --train-list list.tar:R10-TRAIN.jsonl --profile cpu --manifest r10.json \
   --r2-train-pins r10-pins.json --r2-archive-credentials ~/.config/heocr/r2-heocr-runs.env \
   --cmd 'bash in/train.sh' --hours 10
 ```
@@ -91,8 +91,10 @@ CPU launches wait in the local queue by default while the account is full. The l
 `run` must say what it is: `--purpose train` or `--purpose other`. A training run, on a pod (`run`, `hf-train`) or on this machine (`train-local`), starts only if the TRAIN registry's checker calls its list CLEAN.
 
 - **The list is an R2 pin.** Put it in its own small tar in the TRAIN bucket, pin it with the other inputs, and name it: `--train-list TARGET.tar:MEMBER`. The launcher downloads it from R2, checks its size and SHA-256, and checks those bytes. The recipe must name the same file. Every JSONL, TSV, CSV or JSON row list uploaded beside the recipe goes through the same check.
-- **The registry is fetched fresh** from the main branch of the repository named in `~/.config/heocr/train_registry.toml` (`repository = "OWNER/NAME"`, `path = "FOLDER"`; never committed). It holds `check_train.py` and its tables.
+- **The registry is fetched fresh** from the main branch of the repository named in `~/.config/heocr/train_registry.toml` (`repository = "OWNER/NAME"`, `path = "FOLDER"`, `start_path = "FOLDER"`; never committed). They hold `check_train.py` and `check_start.py` with their tables.
 - **Anything but exit 0 and `RESULT: CLEAN` refuses the run**: a hit, a row it cannot check, a missing registry, no network, a timeout. After a wait for capacity the check runs again.
+- **`--train-kind` is required.** `handwriting` (also for router and segmenter lists) makes the checker demand a writer id in every real row; `other` is for everything else.
+- **Starting weights are checked too.** The registry's `check_start.py` refuses banned weights. It reads the recipe, the lists and every pin's SHA-256 before a pod exists. The pod runs it again over all its inputs, inside archives too, before the recipe starts; if it fails there, the recipe never runs and the pod ends itself. `hf-train` and `train-local` run only the first of the two.
 - **There is no override.** An exception is an entry in the registry, made by its owners. `--train-nc` says the model will carry a non-commercial licence; it changes the licence rules only.
 - `--purpose other` is for renders and reading runs. It is refused if the command or an uploaded script has training code.
 - The ledger keeps the purpose, the registry commit and each list's SHA-256.
@@ -100,7 +102,7 @@ CPU launches wait in the local queue by default while the account is full. The l
 What it does not see: lists inside the other pinned archives, and code inside archives. Keep both in the recipe or in the named list.
 
 ```sh
-heocr-remote train-local --train-list LIST.jsonl -- python3 train.py --list LIST.jsonl
+heocr-remote train-local --train-kind other --train-list LIST.jsonl -- python3 train.py --list LIST.jsonl
 ```
 
 ## Large returns: shards straight to R2
