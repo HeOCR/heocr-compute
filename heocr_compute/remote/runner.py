@@ -142,6 +142,7 @@ class Spec:
     purpose: str | None = None             # "train" or "other"; a run that does not say is refused
     train_lists: tuple = ()                # TARGET.tar:MEMBER of an R2 pin; checked by train_gate.py
     train_nc: bool = False                 # the model's licence is non-commercial
+    train_kind: str | None = None          # "handwriting" or "other"; a training run must say
 
 
 def new_run_id(now: dt.datetime) -> str:
@@ -596,7 +597,7 @@ class Runner:
                 pins = train_inputs(spec.archive_train_pins, spec.policy or Policy.load(),
                                     max_bytes=int(spec.max_upload_gb * (1 << 30)) - size)
                 self.out(f"R2 inputs: {len(pins)} approved archive pins checked against the local denylist")
-        train_check = self.check_training(spec, entries, pins)
+        train_check, start_check = self.check_training(spec, entries, pins)
         run_id = new_run_id(self.now())
         name = pod_name(ARCHIVE_PROFILE_MARKER if archive else spec.profile.name, run_id)
         with self.launch_slot(spec, run_id) as (q, waited):
@@ -614,14 +615,15 @@ class Runner:
                 return {"run_id": run_id, "status": "dry_run", "quote": q.__dict__}
             if waited:
                 manifest.verify_local(entries, spec.root, spec.policy or Policy.load())
-                train_check = self.check_training(spec, entries, pins)   # the registry may have moved on
+                train_check, start_check = self.check_training(spec, entries, pins)   # the registry may have moved on
             archive_return = None
             if archive:
                 lifetime = math.ceil(spec.hours * 3600) + 900
                 now = self.now()
                 archive_return = (archive.scope, archive.urls(run_id, lifetime, now),
                                   pins, train_input_urls(pins, lifetime=lifetime, now=now),
-                                  shards and {"scope": shards.scope, "urls": shards.urls(run_id, lifetime, now)})
+                                  shards and {"scope": shards.scope, "urls": shards.urls(run_id, lifetime, now)},
+                                  start_check)
             guard_seconds = 0 if spec.render_bundle or archive else DEADMAN_GRACE + budget.STARTUP_HOURS * 3600
             deadman = self.now() + dt.timedelta(hours=spec.hours, seconds=guard_seconds)
             transport = {"autonomous": True, "r2_archive": archive.scope,
@@ -638,14 +640,14 @@ class Runner:
             return self._execute(spec, entries, run_id, name, q)
         return self._execute(spec, entries, run_id, name, q, archive_return=archive_return)
 
-    def check_training(self, spec: Spec, entries, pins) -> dict | None:
-        """Before any pod: a training run's lists must pass the TRAIN registry's checker (train_gate.py)."""
+    def check_training(self, spec: Spec, entries, pins) -> tuple[dict | None, dict | None]:
+        """Before any pod: a training run's lists and starting weights must pass the registry (train_gate.py)."""
         files = [Path(spec.root) / e.path for e in entries]
         if spec.purpose == "other":
-            if spec.train_lists or spec.train_nc:
-                raise Refused("--train-list and --train-nc belong to --purpose train")
+            if spec.train_lists or spec.train_nc or spec.train_kind:
+                raise Refused("--train-list, --train-kind and --train-nc belong to --purpose train")
             train_gate.refuse_hidden_training(spec.cmd, files)
-            return None
+            return None, None
         if spec.purpose != "train":
             raise Refused("say what the run is: --purpose train or --purpose other")
         if not spec.train_lists:
@@ -658,6 +660,7 @@ class Runner:
             return train_input_urls([pin], lifetime=900, now=self.now())[pin["target"]]
 
         return train_gate.check(lists=spec.train_lists, pins=pins, sign=sign, nc=spec.train_nc, out=self.out,
+                                kind=spec.train_kind, start=[spec.root],
                                 local=[f for f in files if train_gate.is_row_list(f)])
 
     def _job_seconds(self, spec: Spec) -> float:
@@ -864,7 +867,7 @@ class Runner:
             raise RunFailed(f"the job could not be started over SSH in {START_TRIES} tries")
 
     def _launch_archive(self, remote, spec, run_id, pod_id, deadline, transport):
-        scope, urls, pins, input_urls, shards = transport
+        scope, urls, pins, input_urls, shards, start_check = transport
         seconds = int(deadline - self.clock() - PULL_RESERVE)
         if seconds < 1:
             raise DeadlineExceeded("no time left after reserving the R2 verification allowance")
@@ -882,6 +885,8 @@ class Runner:
             settings.update(inputs=pins, input_urls=input_urls)
         if shards:
             settings["shards"] = shards
+        if start_check:
+            settings["start_check"] = start_check
         try:
             result = remote.run("umask 077; cat > /heocr/.archive-secret", input=json.dumps(settings),
                                 timeout=_remaining(self.clock, deadline, 60), check=False)

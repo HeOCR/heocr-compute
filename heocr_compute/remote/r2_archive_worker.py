@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+import sys
 import tarfile
 import time
 import urllib.error
@@ -288,6 +289,22 @@ def publish(root, settings, opener=None):
     upload_and_verify(opener, urls[RECEIPT], raw, len(raw), hashlib.sha256(raw).hexdigest())
 
 
+def check_start(root, settings, log):
+    """Before a training recipe starts: none of its inputs, inside archives too, is a banned starting weight."""
+    folder = root / "start-check"
+    folder.mkdir(mode=0o700)
+    for name in ("check_start.py", "BANNED_WEIGHTS.tsv"):
+        (folder / name).write_text(settings["start_check"][name], encoding="utf-8")
+    items = [str(path) for path in (root / "in", root / "r2-in") if path.is_dir()]
+    result = subprocess.run([sys.executable, "-I", str(folder / "check_start.py"), *items,
+                             *(pin["sha256"] for pin in settings.get("inputs", []))],
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    log.flush()
+    if result.returncode:
+        print("Refused: the starting-weights check did not pass. The recipe was not started.", flush=True)
+        raise ValueError("starting weights refused")
+
+
 def supervise(root):
     secret = root / ".archive-secret"
     started = time.monotonic()
@@ -327,6 +344,8 @@ def supervise(root):
                     r2_input.download(pin, urls[name], inputs / name)
                 log.write(b"R2 inputs verified. Starting job.\n")
                 log.flush()
+            if "start_check" in settings:
+                check_start(root, settings, log)
             seconds = int(settings["seconds"] - (time.monotonic() - started)) if pins else settings["seconds"]
             if seconds <= 0:
                 raise ValueError("R2 inputs consumed the work allowance")

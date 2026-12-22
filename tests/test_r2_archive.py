@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import tarfile
 import tempfile
 from types import SimpleNamespace
@@ -171,6 +172,33 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual((dest / worker.RECEIPT).read_bytes(), objects[worker.RECEIPT])
             self.assertEqual(ledger.runs()[RUN_ID]["final"]["status"], "ok")
             self.assertEqual(api.billed_usd.call_count, 1)
+
+    def test_a_banned_starting_weight_on_the_pod_stops_before_the_recipe(self):
+        checker = ("import pathlib, sys\n"
+                   "text = ''.join(q.read_text() for a in sys.argv[1:] for q in pathlib.Path(a).rglob('*') if q.is_file())\n"
+                   "sys.exit('banned' in text)\n")
+        (self.root / "in").mkdir()
+        real = worker.subprocess.run
+        for content, started in (("invented clean weights", True), ("invented banned weights", False)):
+            with self.subTest(content):
+                (self.root / "in" / "start.pt").write_text(content)
+                (self.root / ".archive-secret").write_text(json.dumps(
+                    {**self.settings, "start_check": {"check_start.py": checker, "BANNED_WEIGHTS.tsv": "sha256\n"}}))
+                calls = []
+
+                def run(args, **kwargs):
+                    calls.append(args[0])
+                    if args[0] not in ("timeout", "sh"):
+                        return real(args, **kwargs)
+
+                with mock.patch.object(worker.subprocess, "run", run), mock.patch.object(worker, "publish") as publish, \
+                        mock.patch("builtins.print"):
+                    self.assertEqual(worker.supervise(self.root), 0 if started else 1)
+                self.assertEqual("timeout" in calls, started)
+                self.assertEqual(publish.called, started)
+                self.assertEqual(calls[-1], "sh")                  # the pod ends itself either way
+                (self.root / "archive.ready").unlink()
+                shutil.rmtree(self.root / "start-check")
 
     def test_supervisor_unlinks_secret_before_child_and_terminates_after_publish(self):
         secret = self.root / ".archive-secret"

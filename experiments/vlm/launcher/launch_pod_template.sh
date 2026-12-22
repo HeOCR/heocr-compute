@@ -23,6 +23,7 @@ VLM_STAGING_ROOT=${VLM_STAGING_ROOT:-}    # --root: the staged input folder
 VLM_PINS=${VLM_PINS:-}                    # --r2-train-pins: pinned R2 inputs JSON (empty: not passed)
 VLM_PURPOSE=${VLM_PURPOSE:-}              # --purpose: train or other
 VLM_TRAIN_LIST=${VLM_TRAIN_LIST:-}        # --train-list: TARGET.tar:MEMBER in the pins (train only; checked before any pod)
+VLM_TRAIN_KIND=${VLM_TRAIN_KIND:-}        # --train-kind: handwriting or other (train only)
 VLM_TRAIN_NC=${VLM_TRAIN_NC:-}            # 1: the model will carry a non-commercial licence (--train-nc)
 VLM_JOB=${VLM_JOB:-}                      # pod-side job script, relative to the staged root (e.g. in/job.sh)
 VLM_PLANS=${VLM_PLANS:-}                  # "GPU|cloud|USD per hour" entries, ';'-separated, cheapest first
@@ -73,6 +74,7 @@ pins=(); [[ -n $VLM_PINS ]] && pins=(--r2-train-pins "$VLM_PINS")
 archive=(); [[ -n $VLM_ARCHIVE_CREDENTIALS ]] && archive=(--r2-archive-credentials "$VLM_ARCHIVE_CREDENTIALS")
 purpose=(--purpose "$VLM_PURPOSE")
 [[ -n $VLM_TRAIN_LIST ]] && purpose+=(--train-list "$VLM_TRAIN_LIST")
+[[ -n $VLM_TRAIN_KIND ]] && purpose+=(--train-kind "$VLM_TRAIN_KIND")
 [[ $VLM_TRAIN_NC == 1 ]] && purpose+=(--train-nc)
 dry=(); [[ -n $mode ]] && dry=("$mode")
 
