@@ -20,15 +20,21 @@ from .r2_archive_worker import (ARCHIVE, MAX_ARCHIVE, MAX_RECEIPT, MAX_SHARD, MA
                                 verify_shard_urls, verify_urls)
 
 
+# The count is only a sanity bound on a hand-written file. What keeps a pod's inputs safe is every per-pin check
+# below (one account, exact key, size and SHA-256, denylist) and the byte total against --max-upload-gb.
+MAX_TRAIN_PINS = 800
+MAX_TRAIN_PIN_FILE = 512 * 1024  # 800 pins of about 350 bytes (about 280 KB) fit with room
+
+
 def train_inputs(path, policy, *, max_bytes):
     """Accept only exact R2 tar pins that also pass the local denylist."""
     with path.open("rb") as stream:
-        raw = stream.read(8193)
-    if len(raw) > 8192:
-        raise ValueError("R2 TRAIN pin list exceeds 8 KiB")
+        raw = stream.read(MAX_TRAIN_PIN_FILE + 1)
+    if len(raw) > MAX_TRAIN_PIN_FILE:
+        raise ValueError("R2 TRAIN pin list exceeds 512 KiB")
     pins = json.loads(raw)
-    if not isinstance(pins, list) or not 1 <= len(pins) <= 8:
-        raise ValueError("expected one to eight R2 TRAIN archive pins")
+    if not isinstance(pins, list) or not 1 <= len(pins) <= MAX_TRAIN_PINS:
+        raise ValueError("expected one to 800 R2 TRAIN archive pins")
     targets = set()
     for pin in pins:
         if not isinstance(pin, dict) or set(pin) != {"transport", "account", "path", "target", "size", "sha256"}:
@@ -61,7 +67,8 @@ def train_input_urls(pins, *, lifetime, now):
         ) for pin in pins}
     except Exception:
         raise ValueError("could not sign the approved R2 TRAIN objects") from None
-    return r2_input.read_urls({"inputs": pins}, json.dumps(urls), now=now, min_remaining=lifetime - 60)
+    return r2_input.read_urls({"inputs": pins}, json.dumps(urls), now=now, min_remaining=lifetime - 60,
+                              max_bytes=r2_input.ARCHIVE_URLS_BYTES)
 
 
 def _credentials(path):

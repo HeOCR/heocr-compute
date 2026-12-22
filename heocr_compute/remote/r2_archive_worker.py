@@ -312,7 +312,7 @@ def supervise(root):
         env = {key: os.environ[key] for key in allowed if key in os.environ}
         pins = settings.get("inputs", [])
         urls = r2_input.read_urls({"inputs": pins}, json.dumps(settings.get("input_urls", {})),
-                                  min_remaining=settings["seconds"])
+                                  min_remaining=settings["seconds"], max_bytes=r2_input.ARCHIVE_URLS_BYTES)
         (root / "archive.ready").touch(exist_ok=False)
         with (root / "out" / "job.log").open("wb") as log:
             if pins:
