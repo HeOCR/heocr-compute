@@ -19,10 +19,10 @@ The Granite backup uses `ibm-granite/granite-docling-v2-2b` at `1188de9c73d1944d
 
 ## Run and collect
 
-Stage only `job.sh`, `unpack.py`, `data.py`, and `train.py` in an approved runner root and create its SSH manifest. Save the two R2 input pins as a JSON array outside that root. Follow the [autonomous R2 archive guide](../../../docs/autonomous-r2-archive.md) for credentials and collection. A small synthetic-only smoke can use:
+Stage only `job.sh`, `unpack.py`, `data.py`, and `train.py` in an approved runner root and create its SSH manifest. Save the two R2 input pins, and a third for a small tar holding the TRAIN roster (`TRAIN_LIST=roster.tar:NAME.jsonl`; `job.sh` must name that file), as a JSON array outside that root. Follow the [autonomous R2 archive guide](../../../docs/autonomous-r2-archive.md) for credentials and collection. A small synthetic-only smoke can use:
 
 ```sh
-heocr-remote run --profile gpu --manifest "$RECIPE_MANIFEST" --root "$RECIPE_ROOT" \
+heocr-remote run --purpose train --train-list "$TRAIN_LIST" --profile gpu --manifest "$RECIPE_MANIFEST" --root "$RECIPE_ROOT" \
   --cmd 'bash in/job.sh smoke --steps 12 --warmup 2' --hours 0.75 --run-cap 3 \
   --r2-train-pins "$INPUT_PINS" --r2-archive-credentials "$ARCHIVE_CREDENTIALS" --yes
 ```

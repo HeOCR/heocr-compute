@@ -16,7 +16,7 @@ exactly two objects. It transfers those URLs over SSH stdin to a pod-local
 mode-600 file, which the supervisor unlinks before starting the renderer.
 
 ```sh
-heocr-remote run --profile gpu --root "$OPEN_INPUT_ROOT" \
+heocr-remote run --purpose other --profile gpu --root "$OPEN_INPUT_ROOT" \
   --manifest "$INPUT_MANIFEST" --cmd 'bash in/render.sh' \
   --hours 2 --run-cap 3 --r2-archive-credentials "$R2_CREDENTIAL_FILE"
 
@@ -44,6 +44,6 @@ Pass the verified data through the applicable CLEAN intake before use.
 
 ### TRAIN inputs from R2
 
-For a trusted training recipe, pass `--r2-train-pins` with a JSON array of exact approved inputs from `heocr-train-private`. Each row has `transport: "r2"`, the Cloudflare `account`, an object `path` ending in `.tar`, a unique `.tar` filename as `target`, the byte `size`, and the `sha256`. Record the approved training manifest, rights and contamination checks separately. The local SSH manifest carries the recipe and the runner still enforces open roots and its denylist. Use `--max-upload-gb` to bound the sum of local and R2 inputs.
+For a trusted training recipe, pass `--r2-train-pins` with a JSON array of exact approved inputs from `heocr-train-private`. Each row has `transport: "r2"`, the Cloudflare `account`, an object `path` ending in `.tar`, a unique `.tar` filename as `target`, the byte `size`, and the `sha256`. A training run also passes `--purpose train --train-list TARGET.tar:MEMBER`, and starts only if the TRAIN registry's checker calls that list CLEAN (see the README). Record rights checks separately. The local SSH manifest carries the recipe and the runner still enforces open roots and its denylist. Use `--max-upload-gb` to bound the sum of local and R2 inputs.
 
 The launcher locally signs object-scoped GETs and sends them over SSH stdin with the output settings. The supervisor deletes the settings file, verifies the inputs into `/heocr/r2-in`, and starts the recipe with the remaining work time. Training commands receive neither the URL nor the signing credential. The same pod deadline governs input download, training, and the archive return. Keep large model weights and training shards on R2 to avoid transferring them through the local SSH manifest.

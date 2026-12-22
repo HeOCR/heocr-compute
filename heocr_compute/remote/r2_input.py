@@ -12,6 +12,11 @@ from urllib.parse import parse_qsl, quote, urlsplit
 BUCKET = "heocr-train-private"
 ENV = "HEOCR_R2_URLS"
 MAX_LIFETIME = 24 * 60 * 60
+# The URL JSON of the pod-env route (hf_train, hf_train_pod) stays at 64 KiB: it travels in one environment variable,
+# and Linux refuses a single string over 128 KiB at exec. The R2 archive route sends its URLs in a file over SSH
+# stdin (no environment, no command line), so it may carry 800 URLs of about 500 bytes each (about 400 KB).
+MAX_URLS_BYTES = 64 * 1024
+ARCHIVE_URLS_BYTES = 1 << 20
 
 
 def check_url(pin, url, *, now, min_remaining, signed_headers="host", method="GET", bucket=BUCKET):
@@ -45,12 +50,12 @@ def check_url(pin, url, *, now, min_remaining, signed_headers="host", method="GE
         raise ValueError(f"invalid, expired or mismatched presigned R2 {method}") from None
 
 
-def read_urls(job, raw, *, now=None, min_remaining=0):
+def read_urls(job, raw, *, now=None, min_remaining=0, max_bytes=MAX_URLS_BYTES):
     pins = {item["target"]: item for item in job["inputs"] if item.get("transport") == "r2"}
     if not pins:
         return {}
     try:
-        if not isinstance(raw, str) or len(raw) > 64 * 1024:
+        if not isinstance(raw, str) or len(raw) > max_bytes:
             raise ValueError
         urls = json.loads(raw)
         if not isinstance(urls, dict) or urls.keys() != pins.keys():
