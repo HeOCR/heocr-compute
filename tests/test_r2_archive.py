@@ -206,6 +206,26 @@ class ArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "archive name"):
             r2_archive.train_inputs(path, Policy(), max_bytes=120)
 
+    def test_train_archive_pin_count_edge_is_800(self):
+        def pins(count):
+            return [{**TRAIN_PIN, "target": f"train-{n}.tar"} for n in range(count)]
+
+        path = self.root / "pins.json"
+        path.write_text(json.dumps(pins(800)))
+        self.assertEqual(len(r2_archive.train_inputs(path, Policy(), max_bytes=10**9)), 800)
+        # the whole file stays under the 512 KiB cap
+        self.assertLess(path.stat().st_size, 512 * 1024)
+        path.write_text(json.dumps(pins(801)))
+        with self.assertRaisesRegex(ValueError, "one to 800"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=10**9)
+        # the byte total still applies at 800
+        path.write_text(json.dumps(pins(800)))
+        with self.assertRaisesRegex(ValueError, "fit the input cap"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=800 * TRAIN_PIN["size"] - 1)
+        path.write_text(" " * (512 * 1024 + 1))
+        with self.assertRaisesRegex(ValueError, "exceeds 512 KiB"):
+            r2_archive.train_inputs(path, Policy(), max_bytes=10**9)
+
     def test_archive_child_sees_verified_inputs_without_signed_urls(self):
         secret = self.root / ".archive-secret"
         source = urls()[worker.ARCHIVE]["GET"]
