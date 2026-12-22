@@ -67,7 +67,8 @@ def train_input_urls(pins, *, lifetime, now):
         ) for pin in pins}
     except Exception:
         raise ValueError("could not sign the approved R2 TRAIN objects") from None
-    return r2_input.read_urls({"inputs": pins}, json.dumps(urls), now=now, min_remaining=lifetime - 60)
+    return r2_input.read_urls({"inputs": pins}, json.dumps(urls), now=now, min_remaining=lifetime - 60,
+                              max_bytes=r2_input.ARCHIVE_URLS_BYTES)
 
 
 def _credentials(path):
