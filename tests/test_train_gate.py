@@ -169,6 +169,14 @@ class GateTest(test_runner.RunnerCase):
         self.launch(purpose="other", train_lists=(), train_kind=None)
         self.assertEqual((self.executed, self.fetched), (1, 0))
 
+    def test_training_code_is_recognised_with_options_and_line_breaks(self):
+        for code in ("ketos -d cuda:0 --workers 8 segtrain -o out", "ketos -d cuda:0 \\\n  train -o out", "lstmtraining --x",
+                     "optimizer.step()", "python3 in/train_lines.py", "finetune_reader.run()"):
+            with self.subTest(code), self.assertRaisesRegex(Refused, "training code"):
+                train_gate.refuse_hidden_training(code, ())
+        for code in ("ketos -d cuda:0 segtest -m m", "bash in/render.sh", "ketos test -m m\necho train done"):
+            train_gate.refuse_hidden_training(code, ())
+
     def test_the_kind_of_list_must_be_said_and_only_handwriting_needs_writers(self):
         self.pin(tar(("list.jsonl", jsonl(None))))
         self.refused("--train-kind", train_kind=None)

@@ -40,7 +40,7 @@ MAX_LIST_OBJECT = 2 << 30        # keep the list in its own small archive, not i
 CHECK_TIMEOUT = 15 * 60
 ROW_SUFFIXES = (".jsonl", ".tsv", ".csv")
 SCRIPT_SUFFIXES = (".py", ".sh", ".bash", ".zsh")
-TRAINING_CODE = re.compile(r"\.backward\(|\boptimi[sz]er\.step\(|\blstmtraining\b|\bketos\s+(?:seg)?train\b"
+TRAINING_CODE = re.compile(r"\.backward\(|\boptimi[sz]er\.step\(|\blstmtraining\b|\bsegtrain\b|\bketos\b(?:[^\n]|\\\n)*?\strain\b"
                            r"|\bfinetune_\w+|\btrain(?:_\w+)?\.py\b")
 
 
