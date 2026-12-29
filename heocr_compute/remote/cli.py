@@ -23,7 +23,8 @@ from . import budget, manifest, profiles
 from .api import RunPod, RunPodError, load_account, load_key
 from .policy import Policy, Refused
 from .ledger import Ledger, state_dir
-from .runner import DEFAULT_CAPACITY_WAIT_HOURS, RunFailed, Runner, Spec, settle_dead_reservations, sweep
+from .runner import (DEFAULT_CAPACITY_WAIT_HOURS, RunFailed, Runner, Spec, refresh_billing,
+                     settle_dead_reservations, sweep)
 
 SMOKE_CAP_USD = 0.50
 SMOKE_INPUT = "A tiny invented input for the remote runner's smoke test.\nLine two of it.\n"
@@ -179,8 +180,13 @@ def cmd_policy(a):
 
 
 def cmd_spend(a):
-    label = load_account()["label"]
-    led = Ledger(account=label)
+    if getattr(a, "refresh_billing", None):
+        api, led = _connect()
+        changed = refresh_billing(api, led, a.refresh_billing)
+        print("Updated provider billing." if changed else "No higher provider charge recorded.")
+    else:
+        led = Ledger(account=load_account()["label"])
+    label = led.account
     m = led.month_to_date(a.month)
     usd = lambda x: f"${x:.2f}" if x == 0 or x >= 1 else f"${x:.4f}"
     print(f"{m['month']}, account {label}: {usd(m['spent'])} spent in {len(m['finals'])} runs"
@@ -354,6 +360,8 @@ def main(argv=None) -> int:
 
     sp = sub.add_parser("spend", help="month-to-date spend from the ledger")
     sp.add_argument("--month", help="YYYY-MM (default: this month, UTC)")
+    sp.add_argument("--refresh-billing", metavar="RUN_ID",
+                    help="recheck one closed provider-billed run and append any higher reading")
     sp.set_defaults(fn=cmd_spend)
 
     sw = sub.add_parser("sweep", help="clean up heocr pods recorded in the caller's ledger")

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 from . import budget, hf_job, r2_input, r2_output, train_gate
 from .api import RunPodError, load_hf_token
+from .ledger import hourly_rate
 from .policy import Policy, Refused
 from .runner import (DEFAULT_CAPACITY_WAIT_HOURS, HF_PROFILE_MARKER, Runner, new_run_id, observe_startup, pod_name,
                      reconcile_startup_cost, record_startup, terminate_confirmed)
@@ -228,6 +229,7 @@ def launch(a, profile, api, ledger):
             telemetry["worker_receipt_required"] = True
         ledger.reserve(run_id, profile=profile.name, pod_type=profile.pod_type, vcpus=profile.vcpus,
                        usd_est=quote.usd_est, hours_max=quote.hours, deadman_utc=deadline.isoformat(),
+                       run_cap=quote.run_cap, month_cap=quote.month_cap,
                        startup_deadline_utc=startup_deadline.isoformat(), autonomous=True,
                        output=job["output"], job_sha256=a.approved_sha256, clean_sha256=job["clean_sha256"],
                        snapshots=job["snapshots"], purpose="train", train_check=train_check, **telemetry)
@@ -348,15 +350,12 @@ def read_r2_receipt(r2, run_id, reserve, cache, *, startup_only=False):
 
 def settle_collection(api, ledger, run_id, run, pod_id, revision, receipt):
     old = run.get("final")
-    if old and (old["status"] != "missing_receipt" or receipt is None):
+    if old and (old["status"] not in ("missing_receipt", "settled_after_the_fact") or not receipt
+                or not receipt.get("finished_utc") or old.get("usd_source") != "provider_billing"):
         return
     reserve, pod = run["reserve"], run.get("pod", {})
     start = pod.get("created_utc") or pod.get("date") or reserve["date"]
     now = dt.datetime.now(dt.timezone.utc)
-    usd = api.billed_usd(pod_id, start, now.isoformat())
-    if usd is None or not math.isfinite(usd) or usd <= 0:
-        print("Provider billing is pending. The estimate remains reserved.")
-        return
     since = dt.datetime.fromisoformat(start.replace("Z", "+00:00"))
     finished = receipt and receipt["finished_utc"]
     if finished:
@@ -365,13 +364,30 @@ def settle_collection(api, ledger, run_id, run, pod_id, revision, receipt):
         finish = min(now, dt.datetime.fromisoformat(reserve["deadman_utc"]))
     status = "missing_receipt" if receipt is None else receipt["status"]
     location = {"r2_receipt_key": revision} if hf_job.is_r2_output(reserve) else {"hub_revision": revision}
+    hours = round(max(0, (finish - since).total_seconds() / 3600), 4)
+    rate = hourly_rate(pod)
+    usd = api.billed_usd(pod_id, start, now.isoformat())
+    if type(usd) not in (int, float) or not math.isfinite(usd) or usd <= 0:
+        usd = 0
+    # A later receipt can supply independent hours even if billing is now unavailable.
+    if old:
+        usd = max(usd, old.get("provider_usd", old["usd"]))
+        location["date"] = old["date"]
     with ledger.locked():
-        if ledger.runs()[run_id].get("final") == old:
-            ledger.final(run_id, pod_type=reserve["pod_type"],
-                         hours=max(0, (finish - since).total_seconds() / 3600), usd=usd,
-                         status="incomplete" if status == "running" else status, pod_id=pod_id,
-                         **location, usd_source="provider_billing",
-                         hours_source="worker_receipt" if finished else "observation_or_deadline_bound")
+        current = ledger.runs()[run_id]
+        if current.get("final") != old:
+            return
+        if not usd:
+            if finished and rate and not old and "usage" not in current:
+                ledger.append({"event": "usage", "run_id": run_id, "hours": hours, "usd_per_hr": rate,
+                               "runtime_usd": round(hours * rate, 4), "usd_method": "worker_runtime"})
+            print("Provider billing is pending. The estimate remains reserved.")
+            return
+        ledger.final(run_id, pod_type=reserve["pod_type"], hours=hours, usd=usd, usd_per_hr=rate,
+                     status="incomplete" if status == "running" else status, pod_id=pod_id,
+                     **location, usd_source="provider_billing", provider_usd=usd,
+                     billing_as_of_utc=now.isoformat(),
+                     hours_source="worker_receipt" if finished else "observation_or_deadline_bound")
 
 
 def collect(a, api, ledger):
