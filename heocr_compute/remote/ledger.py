@@ -7,11 +7,12 @@ Events of a run, all with ``run_id``:
 - ``queue_end``: the wait ended before a reservation was made;
 - ``reserve``: written before a pod is created, with the run's worst-case cost (``usd_est``);
 - ``pod``: the pod's id and its actual hourly price, once created;
-- ``final``: date, pod type, hours and dollars actually spent, and how the run ended.
+- ``final``: date, pod type, hours, budgeted dollars, hourly rate and calculation method.
+- ``usage``: observed worker time while billing is pending (the reservation stays open).
+- ``billing``: a later provider readback, without changing the original final or its month.
 
-Month-to-date spend counts every ``final``, plus the estimate of every reservation without one (a run in
-progress, or one whose runner died before finishing). So a crash can only overstate the month, never
-understate it. ``sweep`` writes the missing ``final`` when it terminates an orphaned pod.
+Month-to-date spend counts the latest final per run with any subsequent billing update,
+plus the estimate of each reservation without a final (a live run or an interrupted launcher). ``sweep`` writes the missing ``final`` when it terminates an orphaned pod.
 
 Every event carries the RunPod account it ran on (``account``, the label from the account file). The
 month's total counts only the current account's runs. Runs on other accounts,
@@ -26,6 +27,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import json
+import math
 import os
 import socket
 from pathlib import Path
@@ -56,6 +58,32 @@ def pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def hourly_rate(pod: dict) -> float | None:
+    rate = pod.get("usd_per_hr")
+    return rate if type(rate) in (int, float) and math.isfinite(rate) and rate > 0 else None
+
+
+def accounted_final(event: dict, pod: dict, billing: dict) -> dict:
+    """Apply the same floor on write and on legacy reads, without changing raw history."""
+    if event.get("usd_source") != "provider_billing":
+        return event
+    result = dict(event)
+    rate = hourly_rate(pod) or hourly_rate(event)
+    provider = max(event.get("provider_usd", event["usd"]), billing.get("provider_usd", 0))
+    result.update(usd_per_hr=rate, provider_usd=provider, usd_method="provider_only")
+    if billing:
+        result["billing_as_of_utc"] = billing["billing_as_of_utc"]
+    amount = max(event["usd"], provider)
+    # Observation/deadline bounds can be many hours too long. Some other hours
+    # are derived from the bill itself. Neither gives an independent measurement.
+    if rate and event.get("hours_source") == "worker_receipt":
+        runtime = round(event["hours"] * rate, 4)
+        result.update(runtime_usd=runtime, usd_method="max_provider_or_runtime")
+        amount = max(amount, runtime)
+    result["usd"] = round(amount, 4)
+    return result
 
 
 class Ledger:
@@ -99,6 +127,9 @@ class Ledger:
         for e in self.events():
             r = runs.setdefault(e["run_id"], {"run_id": e["run_id"]})
             r[e["event"]] = e
+        for run in runs.values():
+            if "final" in run:
+                run["final"] = accounted_final(run["final"], run.get("pod", {}), run.get("billing", {}))
         return runs
 
     def _counts(self, r: dict) -> bool:
@@ -166,5 +197,8 @@ class Ledger:
         return self.append({"event": "pod", "run_id": run_id, **fields})
 
     def final(self, run_id: str, *, pod_type: str, hours: float, usd: float, status: str, **fields) -> dict:
-        return self.append({"event": "final", "run_id": run_id, "pod_type": pod_type,
-                            "hours": round(hours, 4), "usd": round(usd, 4), "status": status, **fields})
+        fields.setdefault("usd_per_hr", None)
+        fields.setdefault("usd_method", "no_pod" if not fields.get("pod_id") else "reported")
+        event = {"event": "final", "run_id": run_id, "pod_type": pod_type,
+                 "hours": round(hours, 4), "usd": round(usd, 4), "status": status, **fields}
+        return self.append(accounted_final(event, {}, {}))

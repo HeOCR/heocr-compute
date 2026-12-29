@@ -160,13 +160,19 @@ Only open training inputs go to a pod: synthetic lists, htext and public-domain 
 `~/.config/heocr/remote/spend.jsonl` (or `$HEOCR_REMOTE_STATE/spend.jsonl`), outside any repository. JSON lines, one per event:
 - `queue`: a waiting run's ID, vCPU request, launcher identity and wait limit;
 - `queue_end`: why a wait ended before reservation;
-- `reserve`: the worst case, before a pod exists;
-- `pod`: the pod's id and billed hourly price;
-- `final`: `date`, `pod_type`, `hours`, `usd`, `status`.
+- `reserve` records the worst case, per-run cap and optional monthly cap before creation.
+- `pod` records the created pod's ID and whole-pod hourly price.
+- `usage` records measured runtime and its cost when positive provider billing is still pending. The full reservation remains open.
+- `final` records `date`, `pod_type`, `hours`, `usd`, `usd_per_hr`, `usd_method` and `status`. Runs without a pod have no hourly rate.
+- `billing` records a later, higher provider reading for a closed run.
 
-Hours are measured from pod creation to confirmed termination, and dollars are rounded up to the started minute.
+For a completed worker receipt, the provider can return a partial positive charge at collection. With a valid rate, `usd` counts the higher of `provider_usd` and `runtime_usd` (hours from pod creation through worker finish times the pod rate). This runtime estimate excludes any later teardown or separate storage charges. The regular foreground runner retains its started-minute calculation with a disk allowance. Deadline bounds and hours inferred from a bill cannot independently establish cost.
 
-Month to date (UTC months) counts every final, plus the worst case of every reservation without one. So a runner that died mid-run can only overstate the month, never understate it. `heocr-remote spend` prints the totals run by run. Each launch quote shows month-to-date spend, the new run's worst case and the live balance.
+`heocr-remote spend` and launch admission apply the same rule to historical receipts in memory. Raw events stay unchanged. Code that reads the ledger should use `Ledger.runs()` for each run's effective final or `Ledger.month_to_date()` for totals. Summing raw final lines can miss corrections or double-count a replacement receipt.
+
+To recheck one closed run later, use `heocr-remote spend --refresh-billing RUN_ID`. This verifies the account, reads provider billing and appends a local event only for an increase. It keeps the original final month. Ordinary spend reporting stays offline. For an open reservation awaiting billing, collect again or let the sweeper reconcile it.
+
+Month-to-date spend counts the latest final per run plus outstanding estimates for the UTC month. Each launch quote shows that total, the new run's worst case and the live balance. The optional monthly cap checks the total before each launch. The per-run cap uses the live quote, and the worker termination timer uses the wall deadline.
 
 **The ledger counts this runner's spend.** Account-balance admission counts open reservations across month boundaries. It retains the full worst case for each unsettled run until billing is reconciled. Pending costs from other projects are outside the ledger, so use a dedicated account for a project-wide budget.
 

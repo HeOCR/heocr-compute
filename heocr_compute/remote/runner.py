@@ -229,6 +229,28 @@ def record_startup(ledger: Ledger, run_id: str, pod_id: str, *, state: str) -> N
             ledger.append({"event": "startup", "run_id": run_id, "pod_id": pod_id, "status": state})
 
 
+def refresh_billing(api, ledger: Ledger, run_id: str) -> bool:
+    """Recheck a closed run on demand. Network I/O never holds the admission lock."""
+    run = ledger.runs().get(run_id, {})
+    final, pod = run.get("final", {}), run.get("pod", {})
+    pod_id = pod.get("pod_id") or final.get("pod_id")
+    if (not ledger._counts(run) or final.get("usd_source") != "provider_billing" or not pod_id
+            or final.get("pod_id", pod_id) != pod_id):
+        raise ValueError("expected a provider-billed run for the current account")
+    start = pod.get("created_utc") or pod.get("date") or run["reserve"]["date"]
+    now = ledger.now().isoformat()
+    billed = api.billed_usd(pod_id, start, now)
+    if type(billed) not in (int, float) or not math.isfinite(billed) or billed <= 0:
+        raise ValueError("positive provider billing unavailable, charge unchanged")
+    with ledger.locked():
+        current = ledger.runs()[run_id]["final"]
+        if current != final or billed <= current["provider_usd"]:
+            return False
+        ledger.append({"event": "billing", "run_id": run_id, "provider_usd": billed,
+                       "billing_as_of_utc": now})
+    return True
+
+
 def reconcile_startup_cost(api, ledger: Ledger, run: dict, now=utcnow) -> bool:
     """Settle a confirmed startup timeout only against positive provider billing."""
     event = run.get("startup", {})
@@ -250,7 +272,8 @@ def reconcile_startup_cost(api, ledger: Ledger, run: dict, now=utcnow) -> bool:
     with ledger.locked():
         if "final" not in ledger.runs()[run["run_id"]]:
             ledger.final(run["run_id"], pod_type=reserve["pod_type"], hours=hours, usd=usd,
-                         status="startup_timeout", pod_id=pod_id, usd_source="provider_billing")
+                         status="startup_timeout", pod_id=pod_id, usd_source="provider_billing",
+                         usd_per_hr=run.get("pod", {}).get("usd_per_hr"), provider_usd=usd)
     return True
 
 
@@ -288,17 +311,22 @@ def settle_dead_reservations(api, ledger: Ledger, *, now=utcnow, out=print, dry_
                 usd, hours, source = 0.0, 0.0, "no pod was ever created"
             else:
                 billed = api.billed_usd(pod_id, start.isoformat(timespec="seconds"), now().isoformat(timespec="seconds"))
-                if billed is None:
+                if (type(billed) not in (int, float) or not math.isfinite(billed) or billed < 0
+                        or (billed == 0 and "usage" in r)):
                     out(f"settle: provider billing for pod {pod_id} (run {rid}) is not readable; left open")
                     continue
                 per = float((r.get("pod") or {}).get("usd_per_hr") or 0)
-                usd, hours, source = round(billed, 4), (round(billed / per, 4) if per else 0.0), "RunPod pod billing readback"
+                usd, source = billed, "RunPod pod billing readback"
+                hours = r["usage"]["hours"] if "usage" in r else (billed / per if per else 0.0)
+            hours_source = "worker_receipt" if "usage" in r else "derived_from_bill"
             settled.append(rid)
             if dry_run:
                 out(f"settle (dry run): would close run {rid}: ${usd:.4f}")
                 continue
             ledger.final(rid, pod_type=res.get("pod_type") or "unknown", hours=hours, usd=usd, status="settled_after_the_fact",
                          pod_id=pod_id, usd_source="provider_billing" if pod_id else "no_pod", billing_source=source,
+                         usd_per_hr=r.get("pod", {}).get("usd_per_hr"), provider_usd=usd if pod_id else None,
+                         hours_source=hours_source if pod_id else "no_pod",
                          billing_as_of_utc=now().isoformat(), previous_estimate_usd=res.get("usd_est"), note=SETTLE_NOTE)
     out(f"settle: {len(settled)} dead reservations closed" if not dry_run else f"settle: {len(settled)} would be closed")
     return settled
@@ -417,7 +445,8 @@ def sweep(api, ledger: Ledger, *, everything: bool = False, dry_run: bool = Fals
             secs = max(0.0, (now() - created).total_seconds())
             rate = float(pod.get("cost") or (r.get("pod") or {}).get("usd_per_hr") or 0)
             ledger.final(rid, pod_type=res.get("pod_type", "?"), hours=secs / 3600,
-                         usd=budget.billed(rate, secs), status="swept", pod_id=pod["id"])
+                         usd=budget.billed(rate, secs), status="swept", pod_id=pod["id"],
+                         usd_per_hr=rate, usd_method="started_minutes")
     if not dry_run:
         for run in ledger.runs().values():
             reconcile_startup_cost(api, ledger, run, now=now)
@@ -635,6 +664,7 @@ class Runner:
                 transport["train_check"] = train_check
             self.ledger.reserve(run_id, profile=spec.profile.name, pod_type=spec.profile.pod_type,
                                 vcpus=spec.profile.vcpus, usd_est=q.usd_est, hours_max=q.hours,
+                                run_cap=q.run_cap, month_cap=q.month_cap,
                                 host=socket.gethostname(), deadman_utc=deadman.isoformat(timespec="seconds"), **transport)
         if archive_return is None:
             return self._execute(spec, entries, run_id, name, q)
@@ -738,7 +768,8 @@ class Runner:
                     usd = budget.billed(rate, secs) if pod_id else 0.0
                     self.ledger.final(run_id, pod_type=spec.profile.pod_type, hours=secs / 3600, usd=usd,
                                       status=status, pod_id=pod_id, error=error, pulled=len(pulled),
-                                      deadman=deadman, self_removal=proof)
+                                      deadman=deadman, self_removal=proof, usd_per_hr=rate if pod_id else None,
+                                      usd_method="started_minutes_with_disk" if pod_id else "no_pod")
             self._untrap(handlers)
             if caffeinate:
                 caffeinate.terminate()
