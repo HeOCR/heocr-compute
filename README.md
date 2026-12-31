@@ -1,5 +1,7 @@
 # heocr-compute
 
+**🌐 Website: [heocr.org](https://heocr.org)**
+
 HeOCR's tooling for running open-data training and engine jobs on rented machines, so a laptop stops being the bottleneck. It has one tool, `heocr-remote`, which runs one job on a [RunPod](https://www.runpod.io) pod and keeps it inside a budget:
 - the live account balance must cover open reservations, the new run's worst case, and a $20 reserve;
 - the per-run cap is $25 by default.
